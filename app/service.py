@@ -90,7 +90,21 @@ class MailService:
                 self.db.upsert_mails(mails)
                 if last_ref:
                     self.db.set_sync_state(name, last_ref)
-                result[name] = {"ok": True, "synced": len(mails), "last_ref": last_ref}
+                # 增量同步只拿新邮件，已缓存邮件的已读状态可能已经在别的客户端变过，
+                # 这里补一次纯 FLAGS 的刷新（不带正文，开销很小）。
+                read_fixed = 0
+                read_states = getattr(provider, "read_states", None)
+                if callable(read_states):
+                    try:
+                        read_fixed = self.db.set_read_states(name, "INBOX", read_states())
+                    except (TokenError, ProviderError):
+                        read_fixed = 0
+                result[name] = {
+                    "ok": True,
+                    "synced": len(mails),
+                    "read_state_fixed": read_fixed,
+                    "last_ref": last_ref,
+                }
             except (TokenError, ProviderError) as exc:
                 result[name] = {"ok": False, "error": str(exc)}
         self.db.audit("sync", account, {"limit": limit}, result)

@@ -132,7 +132,11 @@ class QQProvider(BaseProvider):
             pass
 
     def _fetch(self, client, uid: str) -> tuple[bytes | None, bool]:
-        typ, data = client.fetch(uid, "(BODY.PEEK[] FLAGS)")
+        # 注意顺序：FLAGS 必须写在 BODY.PEEK[] 前面。
+        # imaplib 遇到 literal 时会把响应拆成 (前缀, literal) + 尾块，
+        # 若 FLAGS 跟在 BODY[] 后面，它会落在尾块里，前缀里根本看不到 \Seen，
+        # 结果就是所有邮件都被当成未读（历史 bug）。
+        typ, data = client.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
         if typ != "OK" or not data:
             return None, False
         for item in data:
@@ -186,12 +190,45 @@ class QQProvider(BaseProvider):
         finally:
             self._shutdown(client)
 
+    def read_states(self, folder: str = "INBOX") -> dict[str, bool]:
+        """只拉 FLAGS（不带正文），返回 uid -> 是否已读。
+
+        用途：修正本地缓存的已读状态。只在手机上读过的邮件不会进增量同步，
+        不刷新的话本地会一直显示未读。
+        """
+        client = self._connect()
+        try:
+            client.select(folder, readonly=True)
+            typ, data = client.uid("SEARCH", "ALL")
+            if typ != "OK" or not data:
+                return {}
+            uids = (data[0] or b"").split()
+            states: dict[str, bool] = {}
+            for start in range(0, len(uids), 200):
+                chunk = uids[start : start + 200]
+                typ, fetched = client.uid("FETCH", b",".join(chunk), "(FLAGS)")
+                if typ != "OK":
+                    continue
+                for line in fetched or []:
+                    if not isinstance(line, bytes):
+                        continue
+                    uid = re.search(rb"UID (\d+)", line)
+                    if not uid:
+                        continue
+                    states[uid.group(1).decode()] = b"\\Seen" in line
+            return states
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderError(f"QQ 已读状态同步失败: {exc}") from exc
+        finally:
+            self._shutdown(client)
+
     def sync(self, limit: int = 200, since_ref: str = "") -> tuple[list[Mail], str]:
         client = self._connect()
         folder = "INBOX"
         try:
             client.select(folder, readonly=True)
-            typ, data = client.search(None, "ALL")
+            # 用 UID SEARCH/FETCH：序列号会随删信变化，拿它当外键会在删信后指错邮件。
+            typ, data = client.uid("SEARCH", "ALL")
             if typ != "OK":
                 raise ProviderError(f"IMAP SEARCH 失败: {data}")
             uids = [int(u) for u in (data[0] or b"").split()]
@@ -202,17 +239,23 @@ class QQProvider(BaseProvider):
             mails: list[Mail] = []
             for start in range(0, len(uids), 40):
                 chunk = [str(u) for u in uids[start : start + 40]]
-                typ, fetched = client.fetch(",".join(chunk), "(BODY.PEEK[] FLAGS)")
+                typ, fetched = client.uid("FETCH", ",".join(chunk), "(FLAGS BODY.PEEK[])")
                 if typ != "OK":
                     continue
                 for item in fetched or []:
                     if not (isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes)):
                         continue
                     meta, raw = item[0], item[1]
-                    matched = re.match(rb"(\d+)", meta)
-                    if not matched:
-                        continue
-                    uid = matched.group(1).decode()
+                    # UID FETCH 的响应形如 "12 (UID 2781 FLAGS (\\Seen) BODY[] {123}"：
+                    # 开头那个数字是**序列号**，UID 在括号里。取错就会把易变的序列号当外键。
+                    found = re.search(rb"UID (\d+)", meta)
+                    if found:
+                        uid = found.group(1).decode()
+                    else:  # 个别实现不返回 UID 时退回序列号（保证不丢信，但要接受它会漂）
+                        lead = re.match(rb"(\d+)", meta)
+                        if not lead:
+                            continue
+                        uid = lead.group(1).decode()
                     try:
                         mails.append(self._to_mail(uid, raw, b"\\Seen" in meta, folder))
                     except Exception:  # noqa: BLE001 - skip one malformed message
@@ -335,7 +378,7 @@ class QQProvider(BaseProvider):
         try:
             client.select(folder or "INBOX")
             op = "+FLAGS" if read else "-FLAGS"
-            typ, data = client.store(raw_ref, op, "\\Seen")
+            typ, data = client.uid("STORE", raw_ref, op, "\\Seen")
             if typ != "OK":
                 raise ProviderError(f"标记已读失败: {data}")
             return {"ok": True, "read": read}
@@ -357,10 +400,10 @@ class QQProvider(BaseProvider):
         client = self._connect()
         try:
             client.select(folder or "INBOX")
-            typ, data = client.copy(raw_ref, destination)
+            typ, data = client.uid("COPY", raw_ref, destination)
             if typ != "OK":
                 raise ProviderError(f"移动到 {destination} 失败: {data}")
-            client.store(raw_ref, "+FLAGS", "\\Deleted")
+            client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
             client.expunge()
             return {"ok": True, "moved_to": destination}
         finally:
@@ -373,16 +416,16 @@ class QQProvider(BaseProvider):
             client.select(folder or "INBOX")
             trash = self._trash_name(client)
             if not trash:
-                client.store(raw_ref, "+FLAGS", "\\Deleted")
+                client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
                 return {
                     "ok": True,
                     "soft": True,
                     "note": "未找到回收站文件夹，仅打了 \\Deleted 标记，邮件仍在服务器上，可在网页版恢复。",
                 }
-            typ, data = client.copy(raw_ref, trash)
+            typ, data = client.uid("COPY", raw_ref, trash)
             if typ != "OK":
                 raise ProviderError(f"移入回收站失败: {data}")
-            client.store(raw_ref, "+FLAGS", "\\Deleted")
+            client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
             client.expunge()
             return {"ok": True, "moved_to": trash, "recoverable": True}
         finally:

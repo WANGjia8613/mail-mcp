@@ -178,6 +178,26 @@ class Database:
         with self.session() as conn:
             conn.execute("UPDATE mails SET is_read = ? WHERE id = ?", (int(read), mail_id))
 
+    def set_read_states(self, account: str, folder: str, states: dict[str, bool]) -> int:
+        """按 raw_ref(uid) 批量修正已读状态，返回实际变化的条数。"""
+        if not states:
+            return 0
+        changed = 0
+        with self.session() as conn:
+            rows = conn.execute(
+                "SELECT id, raw_ref, is_read FROM mails WHERE account = ? AND folder = ?",
+                (account, folder),
+            ).fetchall()
+            for row in rows:
+                uid = row["raw_ref"]
+                if uid not in states:
+                    continue
+                want = int(states[uid])
+                if want != row["is_read"]:
+                    conn.execute("UPDATE mails SET is_read = ? WHERE id = ?", (want, row["id"]))
+                    changed += 1
+        return changed
+
     def mark_deleted(self, mail_id: str) -> None:
         with self.session() as conn:
             conn.execute("UPDATE mails SET deleted = 1 WHERE id = ?", (mail_id,))
