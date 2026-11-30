@@ -1,0 +1,12 @@
+data/
+.env
+mail-mcp-image.tar.gz
+build.log
+install.log
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+outlook_token.json
+.venv/

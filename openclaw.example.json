@@ -1,0 +1,16 @@
+{
+  "mcp": {
+    "servers": {
+      "mail": {
+        "url": "http://192.168.1.10:8787/mcp",
+        "transport": "streamable-http",
+        "headers": {
+          "Authorization": "Bearer REPLACE_WITH_ACCESS_TOKEN"
+        },
+        "requestTimeoutMs": 60000,
+        "connectionTimeoutMs": 10000,
+        "supportsParallelToolCalls": false
+      }
+    }
+  }
+}

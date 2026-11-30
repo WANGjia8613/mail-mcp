@@ -1,0 +1,305 @@
+"""SQLite storage: mail cache, full-text index, AI triage results and audit log."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .models import Mail
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.RLock()
+        self._init()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=20, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    @contextmanager
+    def session(self):
+        """Serialize writes and always close the connection (a bare `with conn:` never closes it)."""
+        with self._lock:
+            conn = self._conn()
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
+
+    def _init(self) -> None:
+        with self.session() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS mails (
+                    id TEXT PRIMARY KEY,
+                    account TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    subject TEXT,
+                    sender TEXT,
+                    recipients TEXT,
+                    date TEXT,
+                    snippet TEXT,
+                    body_text TEXT,
+                    is_read INTEGER DEFAULT 0,
+                    has_attachments INTEGER DEFAULT 0,
+                    raw_ref TEXT,
+                    thread_id TEXT,
+                    deleted INTEGER DEFAULT 0,
+                    synced_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_mails_date ON mails(date DESC);
+                CREATE INDEX IF NOT EXISTS idx_mails_account ON mails(account, folder);
+                CREATE VIRTUAL TABLE IF NOT EXISTS mails_fts USING fts5(
+                    mail_id UNINDEXED, subject, sender, body_text, tokenize='unicode61'
+                );
+                CREATE TABLE IF NOT EXISTS sync_state (
+                    account TEXT PRIMARY KEY,
+                    last_ref TEXT,
+                    last_sync TEXT
+                );
+                CREATE TABLE IF NOT EXISTS triage (
+                    mail_id TEXT PRIMARY KEY,
+                    category TEXT,
+                    priority INTEGER DEFAULT 3,
+                    summary TEXT,
+                    action_items TEXT,
+                    needs_reply INTEGER DEFAULT 0,
+                    model TEXT,
+                    updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT,
+                    tool TEXT,
+                    account TEXT,
+                    args TEXT,
+                    result TEXT
+                );
+                """
+            )
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row, full: bool = False) -> dict[str, Any]:
+        d = dict(row)
+        d["is_read"] = bool(d.get("is_read"))
+        d["has_attachments"] = bool(d.get("has_attachments"))
+        d["deleted"] = bool(d.get("deleted"))
+        if not full:
+            d.pop("body_text", None)
+            d.pop("raw_ref", None)
+        return d
+
+    def upsert_mails(self, mails: list[Mail]) -> int:
+        if not mails:
+            return 0
+        with self.session() as conn:
+            for mail in mails:
+                conn.execute(
+                    """INSERT INTO mails
+                       (id, account, folder, subject, sender, recipients, date, snippet,
+                        body_text, is_read, has_attachments, raw_ref, thread_id, deleted, synced_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)
+                       ON CONFLICT(id) DO UPDATE SET
+                         subject=excluded.subject, sender=excluded.sender,
+                         recipients=excluded.recipients, date=excluded.date,
+                         snippet=excluded.snippet, body_text=excluded.body_text,
+                         is_read=excluded.is_read, has_attachments=excluded.has_attachments,
+                         synced_at=excluded.synced_at, deleted=0""",
+                    (
+                        mail.id, mail.account, mail.folder, mail.subject, mail.sender,
+                        json.dumps(mail.recipients, ensure_ascii=False), mail.date, mail.snippet,
+                        mail.body_text, int(mail.is_read), int(mail.has_attachments),
+                        mail.raw_ref, mail.thread_id, _now(),
+                    ),
+                )
+                conn.execute("DELETE FROM mails_fts WHERE mail_id = ?", (mail.id,))
+                conn.execute(
+                    "INSERT INTO mails_fts(mail_id, subject, sender, body_text) VALUES (?,?,?,?)",
+                    (mail.id, mail.subject, mail.sender, mail.body_text),
+                )
+            return len(mails)
+
+    def get_mail(self, mail_id: str, full: bool = True) -> dict[str, Any] | None:
+        with self.session() as conn:
+            row = conn.execute("SELECT * FROM mails WHERE id = ?", (mail_id,)).fetchone()
+            return self._row_to_dict(row, full) if row else None
+
+    def list_mails(
+        self,
+        *,
+        account: str = "",
+        folder: str = "",
+        q: str = "",
+        limit: int = 50,
+        unread_only: bool = False,
+        include_deleted: bool = False,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit or 50), 500))
+        clauses = ["deleted = 0" if not include_deleted else "1 = 1"]
+        args: list[Any] = []
+        if account:
+            clauses.append("account = ?")
+            args.append(account)
+        if folder:
+            clauses.append("folder = ?")
+            args.append(folder)
+        if unread_only:
+            clauses.append("is_read = 0")
+        where = " AND ".join(clauses)
+
+        if q:
+            # LIKE 覆盖中英文子串；FTS5 表仍随写入维护，供后续大数据量时切换。
+            for term in [t for t in str(q).split() if t]:
+                where += " AND (subject LIKE ? OR sender LIKE ? OR body_text LIKE ?)"
+                like = f"%{term}%"
+                args.extend([like, like, like])
+        args.append(limit)
+        with self.session() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM mails WHERE {where} ORDER BY date DESC LIMIT ?", args
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+
+    def mark_read(self, mail_id: str, read: bool) -> None:
+        with self.session() as conn:
+            conn.execute("UPDATE mails SET is_read = ? WHERE id = ?", (int(read), mail_id))
+
+    def mark_deleted(self, mail_id: str) -> None:
+        with self.session() as conn:
+            conn.execute("UPDATE mails SET deleted = 1 WHERE id = ?", (mail_id,))
+            conn.execute("DELETE FROM mails_fts WHERE mail_id = ?", (mail_id,))
+
+    def get_sync_state(self, account: str) -> str:
+        with self.session() as conn:
+            row = conn.execute(
+                "SELECT last_ref FROM sync_state WHERE account = ?", (account,)
+            ).fetchone()
+            return row["last_ref"] if row else ""
+
+    def set_sync_state(self, account: str, last_ref: str) -> None:
+        with self.session() as conn:
+            conn.execute(
+                """INSERT INTO sync_state(account, last_ref, last_sync) VALUES (?,?,?)
+                   ON CONFLICT(account) DO UPDATE SET last_ref=excluded.last_ref,
+                   last_sync=excluded.last_sync""",
+                (account, last_ref, _now()),
+            )
+
+    def counts(self) -> dict[str, Any]:
+        with self.session() as conn:
+            rows = conn.execute(
+                "SELECT account, COUNT(*) AS n, SUM(CASE WHEN is_read=0 THEN 1 ELSE 0 END) AS unread "
+                "FROM mails WHERE deleted=0 GROUP BY account"
+            ).fetchall()
+            return {r["account"]: {"total": r["n"], "unread": r["unread"] or 0} for r in rows}
+
+    def save_triage(self, results: list[dict[str, Any]], model: str = "openclaw") -> int:
+        with self.session() as conn:
+            for item in results:
+                mail_id = str(item.get("mail_id") or item.get("id") or "")
+                if not mail_id:
+                    continue
+                actions = item.get("action_items") or []
+                if isinstance(actions, str):
+                    actions = [a.strip() for a in actions.split("\n") if a.strip()]
+                conn.execute(
+                    """INSERT INTO triage(mail_id, category, priority, summary, action_items,
+                                          needs_reply, model, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(mail_id) DO UPDATE SET
+                         category=excluded.category, priority=excluded.priority,
+                         summary=excluded.summary, action_items=excluded.action_items,
+                         needs_reply=excluded.needs_reply, model=excluded.model,
+                         updated_at=excluded.updated_at""",
+                    (
+                        mail_id,
+                        str(item.get("category") or "其他")[:32],
+                        int(item.get("priority") or 3),
+                        str(item.get("summary") or "")[:1000],
+                        json.dumps(actions, ensure_ascii=False),
+                        int(bool(item.get("needs_reply"))),
+                        model,
+                        _now(),
+                    ),
+                )
+            return len(results)
+
+    def triage_board(self, limit: int = 100) -> dict[str, Any]:
+        with self.session() as conn:
+            rows = conn.execute(
+                """SELECT t.*, m.subject, m.sender, m.date, m.account
+                   FROM triage t LEFT JOIN mails m ON m.id = t.mail_id
+                   WHERE m.deleted = 0 OR m.deleted IS NULL
+                   ORDER BY t.priority ASC, m.date DESC LIMIT ?""",
+                (max(1, min(int(limit or 100), 500)),),
+            ).fetchall()
+            items = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["action_items"] = json.loads(d.get("action_items") or "[]")
+                except (ValueError, TypeError):
+                    d["action_items"] = []
+                d["needs_reply"] = bool(d.get("needs_reply"))
+                items.append(d)
+            by_category: dict[str, list[dict[str, Any]]] = {}
+            for item in items:
+                by_category.setdefault(item.get("category") or "其他", []).append(item)
+            return {
+                "total": len(items),
+                "categories": by_category,
+                "pending_actions": [
+                    {"mail_id": i["mail_id"], "subject": i.get("subject"), "action": a}
+                    for i in items
+                    for a in (i.get("action_items") or [])
+                ],
+                "needs_reply": [i for i in items if i["needs_reply"]],
+            }
+
+    def untriaged(self, limit: int = 30, account: str = "") -> list[dict[str, Any]]:
+        with self.session() as conn:
+            sql = (
+                "SELECT m.id, m.account, m.subject, m.sender, m.date, m.snippet, m.body_text "
+                "FROM mails m LEFT JOIN triage t ON t.mail_id = m.id "
+                "WHERE m.deleted = 0 AND t.mail_id IS NULL"
+            )
+            args: list[Any] = []
+            if account:
+                sql += " AND m.account = ?"
+                args.append(account)
+            sql += " ORDER BY m.date DESC LIMIT ?"
+            args.append(max(1, min(int(limit or 30), 100)))
+            return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+    def audit(self, tool: str, account: str, args: Any, result: Any) -> None:
+        with self.session() as conn:
+            conn.execute(
+                "INSERT INTO audit(ts, tool, account, args, result) VALUES (?,?,?,?,?)",
+                (
+                    _now(), tool, account,
+                    json.dumps(args, ensure_ascii=False, default=str)[:2000],
+                    json.dumps(result, ensure_ascii=False, default=str)[:2000],
+                ),
+            )
+
+    def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.session() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit or 50), 300)),),
+            ).fetchall()
+            return [dict(r) for r in rows]

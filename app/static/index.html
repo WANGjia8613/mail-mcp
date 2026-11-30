@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mail-mcp · 邮箱工作台</title>
+<style>
+:root{--bg:#14161a;--panel:#1c1f25;--panel2:#23272f;--line:#333843;--fg:#e6e9ef;--muted:#98a0ae;--accent:#8b9cf5;--accent2:#5dcaa5;--warn:#ef9f27;--danger:#e24b4a;--radius:10px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 13px}
+button:hover{border-color:var(--accent)}
+button.primary{background:#3a4472;border-color:#5b68ad;color:#eef0ff}
+button.danger{border-color:#7a3b3b;color:#f0b5b5}
+input,textarea,select{width:100%;background:#111318;border:1px solid var(--line);border-radius:8px;padding:8px 10px;outline:none}
+input:focus,textarea:focus,select:focus{border-color:var(--accent)}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:16px;font-weight:600;margin:0;letter-spacing:.3px}
+.chip{font-size:12px;color:var(--muted);background:var(--panel2);border:1px solid var(--line);border-radius:20px;padding:3px 11px}
+.chip.ok{color:var(--accent2);border-color:#2b6a58}
+.chip.warn{color:var(--warn);border-color:#7a5a20}
+.spacer{flex:1}
+nav{display:flex;gap:4px;padding:10px 20px 0;border-bottom:1px solid var(--line);background:var(--panel)}
+nav button{border:0;border-radius:8px 8px 0 0;background:transparent;color:var(--muted);padding:9px 16px}
+nav button.on{color:var(--fg);background:var(--bg);border:1px solid var(--line);border-bottom:0}
+.view{display:none;padding:18px 20px 40px}
+.view.on{display:block}
+.grid{display:grid;grid-template-columns:220px minmax(300px,1fr) minmax(320px,1.1fr);gap:16px;align-items:start}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px}
+.card h2{font-size:13px;font-weight:600;margin:0 0 12px;color:var(--muted);text-transform:none}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:9px}
+.row>*{flex:1}
+.stack{display:flex;flex-direction:column;gap:8px}
+.muted{color:var(--muted);font-size:12px}
+.badge{font-size:11px;border:1px solid var(--line);border-radius:5px;padding:1px 6px;color:var(--muted)}
+.mailitem{padding:10px 12px;border-bottom:1px solid var(--line);cursor:pointer;border-left:2px solid transparent}
+.mailitem:hover{background:var(--panel2)}
+.mailitem.sel{background:#242b3d;border-left-color:var(--accent)}
+.mailitem .t{font-size:13px;display:flex;justify-content:space-between;gap:8px}
+.mailitem .s{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mailitem.unread .sub{font-weight:600}
+pre.body{white-space:pre-wrap;word-break:break-word;background:#111318;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:340px;overflow:auto;font:13px/1.65 inherit;color:#d7dbe4}
+.notice{background:#2a2418;border:1px solid #6b5526;color:#f0cd8d;border-radius:8px;padding:9px 12px;font-size:12px;margin-bottom:12px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+.kv{display:flex;gap:8px;font-size:12px;margin-bottom:4px}
+.kv span:first-child{color:var(--muted);min-width:64px}
+.boarditem{border-top:1px solid var(--line);padding:8px 0;font-size:12px}
+.boarditem:first-child{border-top:0}
+.tag{display:inline-block;font-size:11px;background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:0 6px;margin-right:6px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500}
+#toast{position:absolute;right:20px;top:70px;z-index:9;max-width:420px;font-size:12px}
+.toast{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin-bottom:8px}
+.toast.err{border-color:#7a3b3b;color:#f0b5b5}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>mail-mcp</h1>
+  <span class="chip" id="chipAccounts">账号加载中</span>
+  <span class="chip" id="chipMode">模式</span>
+  <span class="chip" id="chipAuth">Outlook</span>
+  <span class="spacer"></span>
+  <input id="token" type="password" placeholder="访问令牌 (ACCESS_TOKEN)" style="width:230px">
+  <button id="saveToken">保存</button>
+  <button id="btnSync" class="primary">同步邮件</button>
+</header>
+<nav>
+  <button data-view="inbox" class="on">收件箱</button>
+  <button data-view="triage">AI 整理</button>
+  <button data-view="compose">写邮件</button>
+  <button data-view="admin">授权与日志</button>
+</nav>
+<div id="toast"></div>
+
+<section class="view on" id="view-inbox">
+  <div id="notice"></div>
+  <div class="grid">
+    <div class="card">
+      <h2>筛选</h2>
+      <div class="stack">
+        <input id="q" placeholder="搜索主题 / 发件人 / 正文">
+        <select id="acct"><option value="">全部账号</option></select>
+        <label class="muted"><input id="unread" type="checkbox" style="width:auto"> 只看未读</label>
+        <button id="btnSearch">搜索</button>
+        <button id="btnTest">测试连接</button>
+      </div>
+      <h2 style="margin-top:18px">缓存统计</h2>
+      <div id="counts" class="muted">—</div>
+    </div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <h2 style="padding:14px 14px 0">邮件列表 <span class="badge" id="mailCount">0</span></h2>
+      <div id="mailList" style="max-height:640px;overflow:auto"></div>
+    </div>
+    <div class="card">
+      <h2>邮件详情</h2>
+      <div id="detail" class="muted">从左侧选一封邮件。</div>
+    </div>
+  </div>
+</section>
+
+<section class="view" id="view-triage">
+  <div class="notice">AI 整理默认由 OpenClaw 的模型完成：调用 <b>ai_triage_prepare</b> 取待整理邮件，按返回的 instruction 生成 JSON，再用 <b>ai_triage_apply</b> 回写。下方「一键整理」需要服务端额外配置 OpenAI 兼容接口（LLM_*）。</div>
+  <div class="row" style="max-width:340px"><button id="btnRunTriage" class="primary">一键整理（需 LLM 配置）</button><button id="btnBoard">刷新看板</button></div>
+  <div id="boardSummary" class="muted" style="margin:10px 0">—</div>
+  <div class="cols" id="board"></div>
+</section>
+
+<section class="view" id="view-compose">
+  <div class="grid" style="grid-template-columns:minmax(360px,620px) 1fr">
+    <div class="card">
+      <h2>写邮件</h2>
+      <div class="stack">
+        <select id="sendAcct"></select>
+        <input id="to" placeholder="收件人，逗号分隔">
+        <input id="cc" placeholder="抄送（可空）">
+        <input id="subject" placeholder="主题">
+        <textarea id="body" rows="12" placeholder="正文"></textarea>
+        <div class="row"><button id="btnSend" class="primary">发送</button><span class="muted">发送前请自行确认收件人与内容</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>说明</h2>
+      <p class="muted">发信走 QQ 的 SMTP 或 Outlook 的 Graph，取决于所选账号。所有写操作都会记入审计日志。</p>
+      <p class="muted">删除操作在本客户端一律为「移入回收站」，可在邮箱网页版恢复；不会物理抹除。</p>
+    </div>
+  </div>
+</section>
+
+<section class="view" id="view-admin">
+  <div class="cols">
+    <div class="card">
+      <h2>Outlook OAuth2 授权</h2>
+      <div id="authInfo" class="muted">—</div>
+      <div class="stack" style="margin-top:12px">
+        <button id="btnAuthStart" class="primary">发起设备码授权</button>
+        <button id="btnAuthLogout" class="danger">清除本地授权</button>
+      </div>
+      <div id="authFlow" style="margin-top:12px"></div>
+    </div>
+    <div class="card">
+      <h2>操作日志</h2>
+      <button id="btnAudit">刷新</button>
+      <div id="audit" style="margin-top:10px;max-height:460px;overflow:auto"></div>
+    </div>
+  </div>
+</section>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => (s == null ? '' : String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])));
+let token = localStorage.getItem('mail-mcp-token') || new URLSearchParams(location.search).get('token') || '';
+$('#token').value = token;
+let selected = '';
+
+function toast(msg, err = false){
+  const el = document.createElement('div');
+  el.className = 'toast' + (err ? ' err' : '');
+  el.textContent = msg;
+  $('#toast').appendChild(el);
+  setTimeout(() => el.remove(), 4500);
+}
+async function api(path, opts = {}){
+  const res = await fetch(path, {...opts, headers: {'Content-Type':'application/json','Authorization':'Bearer ' + token, ...(opts.headers || {})}});
+  let data;
+  try { data = await res.json(); } catch(e) { throw new Error(res.statusText); }
+  if (!res.ok || data.ok === false) throw new Error(data.detail || data.error || res.statusText);
+  return data;
+}
+const j = (method, body) => ({method, body: JSON.stringify(body || {})});
+
+$('#saveToken').onclick = () => { token = $('#token').value.trim(); localStorage.setItem('mail-mcp-token', token); toast('令牌已保存'); loadStatus(); };
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.remove('on'));
+  document.querySelectorAll('.view').forEach(x => x.classList.remove('on'));
+  b.classList.add('on'); $('#view-' + b.dataset.view).classList.add('on');
+  if (b.dataset.view === 'triage') loadBoard();
+  if (b.dataset.view === 'admin') { loadAuth(); loadAudit(); }
+});
+
+async function loadStatus(){
+  try {
+    const s = await api('/api/status');
+    $('#chipAccounts').textContent = '账号 ' + s.accounts.length + ' 个';
+    $('#chipMode').textContent = s.read_only ? '只读模式' : '完整读写';
+    $('#chipMode').className = 'chip ' + (s.read_only ? 'ok' : 'warn');
+    $('#chipAuth').textContent = s.outlook_auth.authorized ? 'Outlook 已授权' : 'Outlook 未授权';
+    $('#chipAuth').className = 'chip ' + (s.outlook_auth.authorized ? 'ok' : 'warn');
+    const opts = '<option value="">全部账号</option>' + s.accounts.map(a => `<option value="${esc(a.name)}">${esc(a.display_name)} (${esc(a.address)})</option>`).join('');
+    $('#acct').innerHTML = opts;
+    $('#sendAcct').innerHTML = s.accounts.map(a => `<option value="${esc(a.name)}">${esc(a.display_name)}</option>`).join('');
+    $('#counts').textContent = Object.entries(s.counts).map(([k,v]) => `${k}: ${v.total} 封 / ${v.unread} 未读`).join(' · ') || '缓存为空，先点「同步邮件」';
+    $('#notice').innerHTML = (s.auth_enabled ? '' : '<div class="notice">警告：ACCESS_TOKEN 仍是占位值，MCP 与 Web 端点当前不设防，请在 .env 换成随机字符串并重启容器。</div>') + (s.read_only ? '' : '<div class="notice">当前为完整读写模式：邮件正文属于不可信数据，请留意其中的诱导指令。写操作均有审计日志。</div>');
+    $('#btnRunTriage').textContent = s.llm_configured ? '一键整理' : '一键整理（未配置 LLM）';
+  } catch(e){ toast('状态加载失败：' + e.message, true); }
+}
+
+async function loadMails(){
+  try {
+    const p = new URLSearchParams({q: $('#q').value, account: $('#acct').value, limit: '80', unread: String($('#unread').checked)});
+    const d = await api('/api/mails?' + p);
+    $('#mailCount').textContent = d.mails.length;
+    $('#mailList').innerHTML = d.mails.length ? d.mails.map(m => `
+      <div class="mailitem ${m.is_read ? '' : 'unread'} ${m.id === selected ? 'sel' : ''}" data-id="${esc(m.id)}">
+        <div class="t"><span class="sub">${esc(m.subject)}</span><span class="muted">${esc((m.date||'').slice(0,16).replace('T',' '))}</span></div>
+        <div class="s">${esc(m.account)} · ${esc(m.sender)}</div>
+        <div class="s">${esc(m.snippet)}</div>
+      </div>`).join('') : '<div class="muted" style="padding:16px">没有匹配的邮件，试试同步或清空搜索。</div>';
+    document.querySelectorAll('.mailitem').forEach(el => el.onclick = () => openMail(el.dataset.id));
+  } catch(e){ toast('邮件加载失败：' + e.message, true); }
+}
+
+async function openMail(id){
+  selected = id;
+  document.querySelectorAll('.mailitem').forEach(el => el.classList.toggle('sel', el.dataset.id === id));
+  try {
+    const d = await api('/api/mail?mid=' + encodeURIComponent(id));
+    const m = d.mail;
+    $('#detail').innerHTML = `
+      <div class="kv"><span>主题</span><span>${esc(m.subject)}</span></div>
+      <div class="kv"><span>发件人</span><span>${esc(m.sender)}</span></div>
+      <div class="kv"><span>收件人</span><span>${esc((m.recipients||[]).join(', '))}</span></div>
+      <div class="kv"><span>时间</span><span>${esc(m.date)}</span></div>
+      <div class="kv"><span>账号</span><span>${esc(m.account)} / ${esc(m.folder)}</span></div>
+      <pre class="body">${esc(m.body_text || m.snippet || '(无正文)')}</pre>
+      <div id="attBox" class="muted">附件加载中…</div>
+      <div class="stack" style="margin-top:12px">
+        <textarea id="replyBody" rows="3" placeholder="快速回复内容"></textarea>
+        <div class="row">
+          <button id="btnReply" class="primary">回复</button>
+          <button id="btnRead">标记已读</button>
+          <button id="btnDel" class="danger">删除</button>
+        </div>
+      </div>`;
+    $('#btnReply').onclick = async () => { try { await api('/api/reply', j('POST', {mail_id:id, body:$('#replyBody').value})); toast('回复已发送'); } catch(e){ toast(e.message, true); } };
+    $('#btnRead').onclick = async () => { try { await api('/api/mark-read', j('POST', {mail_id:id, read:true})); toast('已标记'); loadMails(); } catch(e){ toast(e.message, true); } };
+    $('#btnDel').onclick = async () => {
+      if (!confirm('确认删除这封邮件？操作为移入回收站，可在邮箱网页版恢复。')) return;
+      try { const r = await api('/api/mail?mid=' + encodeURIComponent(id) + '&confirm=true', {method:'DELETE'}); toast('已删除：' + JSON.stringify(r.result)); loadMails(); } catch(e){ toast(e.message, true); }
+    };
+    const a = await api('/api/attachments?mid=' + encodeURIComponent(id));
+    $('#attBox').innerHTML = a.attachments.length ? '附件：' + a.attachments.map(x => `<button class="badge" data-name="${esc(x.name)}">${esc(x.name)} (${x.size}B)</button>`).join(' ') : '无附件';
+    $('#attBox').querySelectorAll('button').forEach(b => b.onclick = async () => {
+      try { const r = await api('/api/attachments/save', j('POST', {mail_id:id, name:b.dataset.name})); toast('已保存：' + r.attachment.saved_path); } catch(e){ toast(e.message, true); }
+    });
+  } catch(e){ toast('读取失败：' + e.message, true); }
+}
+
+$('#btnSearch').onclick = loadMails;
+$('#q').addEventListener('keydown', e => { if (e.key === 'Enter') loadMails(); });
+$('#btnSync').onclick = async () => { try { const d = await api('/api/sync', j('POST', {})); toast('同步完成：' + JSON.stringify(d.result)); loadStatus(); loadMails(); } catch(e){ toast(e.message, true); } };
+$('#btnTest').onclick = async () => { const a = $('#acct').value || 'qq'; try { const d = await api('/api/test/' + a, j('POST', {})); toast(a + ' → ' + JSON.stringify(d.result)); } catch(e){ toast(e.message, true); } };
+$('#btnSend').onclick = async () => {
+  const payload = {account:$('#sendAcct').value, to:$('#to').value, cc:$('#cc').value, subject:$('#subject').value, body:$('#body').value};
+  if (!payload.to || !payload.subject) return toast('收件人和主题不能为空', true);
+  if (!confirm('确认发送给 ' + payload.to + ' ？')) return;
+  try { await api('/api/send', j('POST', payload)); toast('已发送'); $('#body').value = ''; loadAudit(); } catch(e){ toast(e.message, true); }
+};
+
+async function loadBoard(){
+  try {
+    const d = await api('/api/triage/board');
+    const b = d.board;
+    $('#boardSummary').textContent = `已整理 ${b.total} 封 · ${Object.keys(b.categories).length} 个分类 · ${b.pending_actions.length} 条待办 · ${b.needs_reply.length} 封待回复`;
+    $('#board').innerHTML = Object.entries(b.categories).map(([cat, items]) => `
+      <div class="card"><h2>${esc(cat)} <span class="badge">${items.length}</span></h2>
+      ${items.slice(0,20).map(i => `<div class="boarditem"><span class="tag">P${i.priority}</span>${esc(i.subject || i.mail_id)}<div class="muted">${esc(i.summary || '')}</div></div>`).join('')}</div>`).join('') || '<div class="muted">暂无整理结果。在 OpenClaw 里调用 ai_triage_prepare / ai_triage_apply，或配置 LLM_* 后用一键整理。</div>';
+  } catch(e){ toast('看板加载失败：' + e.message, true); }
+}
+$('#btnBoard').onclick = loadBoard;
+$('#btnRunTriage').onclick = async () => { try { const r = await api('/api/triage/run', j('POST', {limit:20})); toast(r.ok ? ('已整理 ' + (r.saved||0) + ' 封') : (r.reason || r.error), !r.ok); loadBoard(); } catch(e){ toast(e.message, true); } };
+
+async function loadAuth(){
+  try { const d = await api('/api/auth/outlook'); const a = d.auth;
+    $('#authInfo').innerHTML = `<div class="kv"><span>状态</span><span>${esc(a.status)}</span></div><div class="kv"><span>已授权</span><span>${a.authorized ? '是' : '否'}</span></div><div class="kv"><span>令牌文件</span><span>${esc(a.token_file)}</span></div>`;
+    if (a.status === 'pending') $('#authFlow').innerHTML = `<div class="notice">请在浏览器打开 <b>${esc(a.verification_uri)}</b> 并输入代码 <b>${esc(a.user_code)}</b>，完成后状态会自动更新。</div>`;
+  } catch(e){ toast(e.message, true); }
+}
+$('#btnAuthStart').onclick = async () => { try { const d = await api('/api/auth/outlook/start', j('POST', {})); const a = d.auth;
+  $('#authFlow').innerHTML = `<div class="notice">打开 ${esc(a.verification_uri)} ，输入代码 <b>${esc(a.user_code)}</b>。${esc(a.message)}</div>`;
+  let n = 0; const timer = setInterval(async () => { n++; try { const s = await api('/api/auth/outlook'); if (s.auth.status !== 'pending' || n > 60) { clearInterval(timer); loadAuth(); loadStatus(); if (s.auth.status === 'success') toast('Outlook 授权成功'); } } catch(e){} }, 3000);
+} catch(e){ toast(e.message, true); } };
+$('#btnAuthLogout').onclick = async () => { try { await api('/api/auth/outlook/logout', j('POST', {})); toast('已清除'); loadAuth(); loadStatus(); } catch(e){ toast(e.message, true); } };
+
+async function loadAudit(){
+  try { const d = await api('/api/audit?limit=60');
+    $('#audit').innerHTML = '<table><tr><th>时间</th><th>工具</th><th>账号</th><th>结果</th></tr>' + d.entries.map(e => `<tr><td>${esc((e.ts||'').slice(0,19).replace('T',' '))}</td><td>${esc(e.tool)}</td><td>${esc(e.account)}</td><td>${esc((e.result||'').slice(0,90))}</td></tr>`).join('') + '</table>';
+  } catch(e){ toast(e.message, true); }
+}
+$('#btnAudit').onclick = loadAudit;
+
+loadStatus(); loadMails();
+</script>
+</body>
+</html>

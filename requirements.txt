@@ -1,0 +1,12 @@
+# 直接依赖。注意两点：
+# 1) uvicorn 不要写 [standard]：它会拖 uvloop/httptools/watchfiles/websockets，
+#    离线 wheels 少一环整个离线构建就挂；本项目纯 asyncio，用不到这些 extras。
+# 2) mcp 必须 >=1.30：1.10.x 会 from pydantic._internal._typing_extra import eval_type_backport，
+#    而 pydantic 2.14 已经删了这个私有函数，装上就 ImportError 起不来。
+mcp>=1.30.0,<2.0.0
+fastapi>=0.165.0
+uvicorn>=0.55.0
+msal>=1.39.0
+httpx>=0.29.0
+beautifulsoup4>=4.15.0
+python-dotenv>=1.2.4

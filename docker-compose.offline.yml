@@ -1,0 +1,26 @@
+# 离线构建：依赖包已放在 wheels/ 目录，构建过程完全不连 PyPI
+# 使用：docker compose -f docker-compose.offline.yml up -d --build
+services:
+  mail-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.offline
+    image: mail-mcp:offline
+    container_name: mail-mcp
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+    ports:
+      # 默认只绑回环地址：OpenClaw 就在本机，用不着对外暴露。
+      # 要用手机/电脑在局域网看 Web 工作台，把 BIND_IP 改成 0.0.0.0
+      # （或改成路由器里 NAS 的内网 IP），改完 docker compose up -d 生效。
+      - "${BIND_IP:-127.0.0.1}:8787:8787"
+      - "${BIND_IP:-127.0.0.1}:8788:8788"
+    networks:
+      - mail-mcp-net
+
+networks:
+  mail-mcp-net:
+    name: mail-mcp-net

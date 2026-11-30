@@ -1,0 +1,226 @@
+"""Service layer: multi-account routing, sync, write guards and audit logging."""
+from __future__ import annotations
+
+import base64
+import re
+import time
+from typing import Any
+
+from .config import Settings, settings as default_settings
+from .db import Database
+from .models import SendPayload, parse_mail_id
+from .oauth import TokenError, get_token_manager
+from .provider_base import BaseProvider, ProviderError
+from .provider_graph import GraphProvider
+from .provider_qq import QQProvider
+
+
+class WriteBlocked(PermissionError):
+    pass
+
+
+class MailService:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        db: Database | None = None,
+        tokens=None,
+    ):
+        self.settings = settings or default_settings
+        self.db = db or Database(self.settings.db_path)
+        self.tokens = tokens or get_token_manager(self.settings)
+        self.providers: dict[str, BaseProvider] = {}
+        for name, cfg in self.settings.accounts.items():
+            if name == "qq":
+                self.providers[name] = QQProvider(cfg)  # type: ignore[arg-type]
+            elif name == "outlook":
+                self.providers[name] = GraphProvider(cfg, self.settings, self.tokens)  # type: ignore[arg-type]
+        self._status_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    # ---------- accounts ----------
+
+    def accounts(self) -> list[dict[str, Any]]:
+        out = []
+        for name, cfg in self.settings.accounts.items():
+            item: dict[str, Any] = {
+                "name": name,
+                "display_name": cfg.display_name,
+                "address": cfg.address,
+                "enabled": cfg.enabled,
+                "type": "IMAP/SMTP" if name == "qq" else "Microsoft Graph",
+            }
+            if name == "outlook":
+                item["authorized"] = self.tokens.has_token()
+                item["auth_status"] = self.tokens.status().get("status", "idle")
+            else:
+                item["authorized"] = bool(getattr(cfg, "auth_code", ""))
+            out.append(item)
+        return out
+
+    def test_account(self, name: str) -> dict[str, Any]:
+        provider = self.provider(name)
+        try:
+            result = provider.test_connection()
+        except (TokenError, ProviderError) as exc:
+            result = {"ok": False, "account": name, "error": str(exc)}
+        self._status_cache[name] = (time.time(), result)
+        self.db.audit("test_account", name, {}, result)
+        return result
+
+    def provider(self, name: str) -> BaseProvider:
+        if name not in self.providers:
+            raise ProviderError(f"未配置的账号: {name}（可用: {', '.join(self.providers) or '无'}）")
+        return self.providers[name]
+
+    def _resolve(self, mail_id: str) -> tuple[BaseProvider, str, str]:
+        account, folder, raw_ref = parse_mail_id(mail_id)
+        return self.provider(account), raw_ref, folder
+
+    # ---------- read ----------
+
+    def sync(self, account: str = "", limit: int | None = None) -> dict[str, Any]:
+        limit = limit or self.settings.sync_limit
+        result: dict[str, Any] = {}
+        for name, provider in self.providers.items():
+            if account and name != account:
+                continue
+            try:
+                since = self.db.get_sync_state(name)
+                mails, last_ref = provider.sync(limit, since)
+                self.db.upsert_mails(mails)
+                if last_ref:
+                    self.db.set_sync_state(name, last_ref)
+                result[name] = {"ok": True, "synced": len(mails), "last_ref": last_ref}
+            except (TokenError, ProviderError) as exc:
+                result[name] = {"ok": False, "error": str(exc)}
+        self.db.audit("sync", account, {"limit": limit}, result)
+        return result
+
+    def list_folders(self, account: str) -> list[dict[str, Any]]:
+        return self.provider(account).list_folders()
+
+    def list_mails(
+        self,
+        *,
+        q: str = "",
+        account: str = "",
+        folder: str = "",
+        limit: int = 50,
+        unread_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        rows = self.db.list_mails(
+            q=q, account=account, folder=folder, limit=limit, unread_only=unread_only
+        )
+        for row in rows:
+            row["recipients"] = _safe_list(row.get("recipients"))
+        return rows
+
+    def get_mail(self, mail_id: str) -> dict[str, Any]:
+        cached = self.db.get_mail(mail_id, full=True)
+        if cached:
+            cached["recipients"] = _safe_list(cached.get("recipients"))
+            return cached
+        provider, raw_ref, folder = self._resolve(mail_id)
+        mail = provider.get_mail(raw_ref, folder, mail_id)
+        self.db.upsert_mails([mail])
+        out = mail.to_dict(full=True)
+        out["date"] = mail.date
+        return out
+
+    def list_attachments(self, mail_id: str) -> list[dict[str, Any]]:
+        provider, raw_ref, folder = self._resolve(mail_id)
+        return [a.to_dict() for a in provider.list_attachments(raw_ref, folder, mail_id)]
+
+    def get_attachment(
+        self, mail_id: str, name: str, save_to_disk: bool = True, return_base64: bool = False
+    ) -> dict[str, Any]:
+        provider, raw_ref, folder = self._resolve(mail_id)
+        att = provider.get_attachment(raw_ref, folder, mail_id, name)
+        out: dict[str, Any] = {
+            "mail_id": mail_id,
+            "name": att.name,
+            "content_type": att.content_type,
+            "size": att.size,
+        }
+        if save_to_disk and att.content_base64:
+            safe = re.sub(r"[^\w.\-()\u4e00-\u9fff]", "_", att.name)[:120]
+            target = self.settings.attachment_dir / f"{re.sub(r'[^A-Za-z0-9_-]', '_', mail_id)[-40:]}_{safe}"
+            target.write_bytes(base64.b64decode(att.content_base64))
+            out["saved_path"] = str(target)
+            out["note"] = "附件仅保存为文件，不会自动打开或执行。"
+        if return_base64:
+            out["content_base64"] = att.content_base64
+        self.db.audit("get_attachment", mail_id.split(":", 1)[0], {"name": name}, out)
+        return out
+
+    # ---------- writes ----------
+
+    def _guard(self, tool: str) -> None:
+        if self.settings.read_only:
+            raise WriteBlocked("READ_ONLY=true，当前为只读模式，写操作已禁用。")
+
+    def send(self, payload: SendPayload, account: str = "qq") -> dict[str, Any]:
+        self._guard("send")
+        result = self.provider(account).send(payload)
+        self.db.audit("send_mail", account, _payload_preview(payload), result)
+        return result
+
+    def reply(self, mail_id: str, body: str) -> dict[str, Any]:
+        self._guard("reply")
+        provider, raw_ref, folder = self._resolve(mail_id)
+        result = provider.reply(raw_ref, folder, mail_id, body)
+        self.db.audit("reply_mail", mail_id.split(":", 1)[0], {"mail_id": mail_id}, result)
+        return result
+
+    def mark_read(self, mail_id: str, read: bool = True) -> dict[str, Any]:
+        self._guard("mark_read")
+        provider, raw_ref, folder = self._resolve(mail_id)
+        result = provider.mark_read(raw_ref, folder, read)
+        self.db.mark_read(mail_id, read)
+        self.db.audit("mark_read", mail_id.split(":", 1)[0], {"mail_id": mail_id, "read": read}, result)
+        return result
+
+    def move(self, mail_id: str, destination: str) -> dict[str, Any]:
+        self._guard("move")
+        provider, raw_ref, folder = self._resolve(mail_id)
+        result = provider.move(raw_ref, folder, destination)
+        self.db.mark_deleted(mail_id)
+        self.db.audit("move_mail", mail_id.split(":", 1)[0], {"mail_id": mail_id, "to": destination}, result)
+        return result
+
+    def delete(self, mail_id: str, confirm: bool = False) -> dict[str, Any]:
+        self._guard("delete")
+        if not confirm:
+            raise WriteBlocked("删除需要显式 confirm=true；删除为移入回收站，可在邮箱网页版恢复。")
+        provider, raw_ref, folder = self._resolve(mail_id)
+        result = provider.delete(raw_ref, folder)
+        self.db.mark_deleted(mail_id)
+        self.db.audit("delete_mail", mail_id.split(":", 1)[0], {"mail_id": mail_id}, result)
+        return result
+
+    def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self.db.audit_log(limit)
+
+
+def _safe_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            import json
+
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, list) else [str(parsed)]
+        except ValueError:
+            return [value]
+    return []
+
+
+def _payload_preview(payload: SendPayload) -> dict[str, Any]:
+    return {
+        "to": payload.to,
+        "cc": payload.cc,
+        "subject": payload.subject,
+        "body_length": len(payload.body),
+        "attachments": [a.get("name") for a in payload.attachments],
+    }
