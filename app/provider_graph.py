@@ -248,7 +248,9 @@ class GraphProvider(BaseProvider):
                 return str(folder.get("id"))
         return destination
 
-    def move(self, raw_ref: str, folder: str, destination: str) -> dict[str, Any]:
+    def move(
+        self, raw_ref: str, folder: str, destination: str, message_id: str = ""
+    ) -> dict[str, Any]:
         folder_id = self._resolve_folder_id(destination)
         self._request(
             "POST", f"/me/messages/{raw_ref}/move",

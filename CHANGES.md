@@ -1,5 +1,59 @@
 # 变更记录
 
+## 0.1.3 — 写路径全面跑通：发信/标记/移动/删除，外加文件夹级同步
+
+上一版只验证了「读」。这一版把写路径（发信、回复、标记已读、移动、删除）逐个在真实 QQ 邮箱上跑通，
+过程中又挖出 6 个 bug。写权限（`READ_ONLY=false`）从这一版开始实测可用。
+
+### 修复
+
+1. **`send_mail` 永远失败（阻塞级）**
+   - 现象：返回 `QQ SMTP 发信失败: {}`，看不出任何原因。
+   - 根因：`getaddresses()` 自 Python 3.12 起走严格解析（CVE-2023-27043 修复），
+     传入空字符串会导致整个字段被判定非法：`getaddresses(["a@b.com", "", ""])` 返回 `[('', '')]`，
+     收件人变成空列表，`send_message(to_addrs=[])` 抛 `SMTPRecipientsRefused({})`——错误信息就是一对空花括号。
+   - 修法：新增 `parse_addresses()`，先丢弃空值再解析；`_to_mail` 解析收件人、`reply` 解析发件人同改。
+   - 另：`_send_raw` 现在对「无收件人 / 认证失败 / 收件人被拒 / 其他 SMTP 错误」分别给出可读信息。
+
+2. **文件夹名中文乱码 + 命令直接崩**
+   - `list_folders` 返回的是 modified UTF-7 原始名，用户看到的是 `&UXZO1mWHTvZZOQ-`。
+   - 新增 `imap_utf7_decode()`（显示用）与 `imap_utf7_encode()`（回传给服务器用）。
+     imaplib 只接受 ASCII 参数，直接传中文名会抛
+     `UnicodeEncodeError: 'ascii' codec can't encode characters`。
+   - 新增 `resolve_folder()`：可读名 / 原始名都接受，统一解析成服务器认的原始名。
+
+3. **带空格的文件夹名直接被服务器拒**
+   - `Deleted Messages` 这类名字必须加引号：imaplib 的 `select/copy/store` 都不会替你加，
+     实测报 `[CLIENTBUG] UID parameters. Check syntax`。
+   - 新增 `quote_mailbox()`，select/copy/move 全部经过它。
+
+4. **`expunge()` 会删掉别人的邮件（安全级）**
+   - 原实现 `client.expunge()` 会把该文件夹里**所有**带 `\Deleted` 的邮件永久清除，
+     包括用户在网页版/手机上标了删除还没清的那些。
+   - 改为 `UID EXPUNGE <uid>`（UIDPLUS），只清自己那一封；
+     服务器不支持 UIDPLUS 时退回「只打标记 + 明确提示」，绝不裸 expunge。
+
+5. **移动后引用失效，再操作就 NONEXISTENT**
+   - IMAP 规定 MOVE 后 UID 会变。原代码移完不更新本地引用，后续标记/移回全部报
+     `[NONEXISTENT] Mails not exist`。
+   - 改成：服务器支持 `MOVE` 时用原子 MOVE（不再产生 `\Deleted` 中间态）；
+     新 UID 优先从 `COPYUID` 响应解析，拿不到（QQ 的 MOVE 就不给）就同步源/目标文件夹、
+     再按 `Message-ID` 重定位，返回 `new_mail_id` 供后续调用。
+
+6. **只能同步收件箱**
+   - 新增 `SYNC_FOLDERS`（默认 `INBOX`；`*` = 所有可选文件夹；也可写可读中文名），
+     `sync_state` 改成按 `账号:文件夹` 分开记录，已读状态也按文件夹各自修正。
+
+### 验证（真实 QQ 邮箱：INBOX 87 封 + 归档）
+
+- 发信 → 同步能收到（`synced:1`）→ 搜到 → 删除进回收站 → 缓存同步移除
+- `mark_read(true/false)` 双向生效，`read_state_fixed` 能纠正本地漂移
+- 跨文件夹移动：INBOX →「其他文件夹/邮件归档」→ 用返回的 `new_mail_id` 标记已读（证明新 UID 有效）
+  → 移回 INBOX → 删除，全链路通过
+- 移动用中文文件夹名可用（走 `resolve_folder` + UTF-7 编码）
+- 删除只影响目标那一封，未触碰其他 `\Deleted` 标记
+- 最终状态：INBOX 87 封（全已读）+ 归档 1 封（服务器端本就是未读），缓存与服务器一致
+
 ## 0.1.2 — 修复已读状态永远为「未读」+ 改用 UID 做邮件外键
 
 在真实 QQ 邮箱（87 封）上跑第一次同步时发现：服务器端全部 `\Seen`，本地缓存却是 87 封全未读。

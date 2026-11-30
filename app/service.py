@@ -8,7 +8,7 @@ from typing import Any
 
 from .config import Settings, settings as default_settings
 from .db import Database
-from .models import SendPayload, parse_mail_id
+from .models import SendPayload, make_mail_id, parse_mail_id
 from .oauth import TokenError, get_token_manager
 from .provider_base import BaseProvider, ProviderError
 from .provider_graph import GraphProvider
@@ -78,6 +78,24 @@ class MailService:
 
     # ---------- read ----------
 
+    def _folders_for(self, provider: Any) -> list[str]:
+        wanted = self.settings.sync_folders or ["INBOX"]
+        if "*" not in wanted:
+            return wanted
+        try:
+            return [f["id"] for f in provider.list_folders() if f.get("selectable", True)]
+        except Exception:  # noqa: BLE001 - 列不出文件夹就退回收件箱
+            return ["INBOX"]
+
+    def _sync_one_folder(self, name: str, provider: Any, folder: str, limit: int) -> int:
+        """同步单个文件夹，返回新增/更新条数（供移动后重建缓存用）。"""
+        since = self.db.get_sync_state(name, folder)
+        mails, ref = provider.sync(limit, since, folder=folder)
+        count = self.db.upsert_mails(mails)
+        if ref:
+            self.db.set_sync_state(name, ref, folder)
+        return count
+
     def sync(self, account: str = "", limit: int | None = None) -> dict[str, Any]:
         limit = limit or self.settings.sync_limit
         result: dict[str, Any] = {}
@@ -85,26 +103,29 @@ class MailService:
             if account and name != account:
                 continue
             try:
-                since = self.db.get_sync_state(name)
-                mails, last_ref = provider.sync(limit, since)
-                self.db.upsert_mails(mails)
-                if last_ref:
-                    self.db.set_sync_state(name, last_ref)
-                # 增量同步只拿新邮件，已缓存邮件的已读状态可能已经在别的客户端变过，
-                # 这里补一次纯 FLAGS 的刷新（不带正文，开销很小）。
-                read_fixed = 0
-                read_states = getattr(provider, "read_states", None)
-                if callable(read_states):
-                    try:
-                        read_fixed = self.db.set_read_states(name, "INBOX", read_states())
-                    except (TokenError, ProviderError):
-                        read_fixed = 0
+                total = 0
+                fixed = 0
+                last_ref = ""
+                for folder in self._folders_for(provider):
+                    since = self.db.get_sync_state(name, folder)
+                    mails, ref = provider.sync(limit, since, folder=folder)
+                    total += self.db.upsert_mails(mails)
+                    if ref:
+                        self.db.set_sync_state(name, ref, folder)
+                    last_ref = ref or last_ref
+                    read_states = getattr(provider, "read_states", None)
+                    if callable(read_states):
+                        try:
+                            fixed += self.db.set_read_states(name, folder, read_states(folder))
+                        except (TokenError, ProviderError):
+                            pass
                 result[name] = {
                     "ok": True,
-                    "synced": len(mails),
-                    "read_state_fixed": read_fixed,
+                    "synced": total,
+                    "read_state_fixed": fixed,
                     "last_ref": last_ref,
                 }
+                continue
             except (TokenError, ProviderError) as exc:
                 result[name] = {"ok": False, "error": str(exc)}
         self.db.audit("sync", account, {"limit": limit}, result)
@@ -197,9 +218,40 @@ class MailService:
     def move(self, mail_id: str, destination: str) -> dict[str, Any]:
         self._guard("move")
         provider, raw_ref, folder = self._resolve(mail_id)
-        result = provider.move(raw_ref, folder, destination)
-        self.db.mark_deleted(mail_id)
-        self.db.audit("move_mail", mail_id.split(":", 1)[0], {"mail_id": mail_id, "to": destination}, result)
+        row = self.db.get_mail(mail_id, full=False) or {}
+        thread_id = str(row.get("thread_id") or "")
+        account = mail_id.split(":", 1)[0]
+
+        result = provider.move(raw_ref, folder, destination, message_id=thread_id)
+        new_folder = str(result.get("new_folder") or result.get("moved_to") or "")
+        new_ref = str(result.get("new_ref") or "")
+        new_id = ""
+
+        if new_ref and new_folder:
+            # 服务器回了 COPYUID：直接把本地记录迁过去，不用再同步
+            new_id = make_mail_id(account, new_folder, new_ref)
+            self.db.relocate_mail(mail_id, new_id, new_folder, new_ref)
+        elif new_folder:
+            # QQ 这类不回 COPYUID 的服务器：同步源/目标文件夹重建缓存，
+            # 再按 Message-ID 找回落在新文件夹里的那条记录
+            limit = self.settings.sync_limit
+            for target in {folder, new_folder}:
+                try:
+                    self._sync_one_folder(account, provider, target, limit)
+                except (TokenError, ProviderError):
+                    pass
+            new_id = self.db.find_mail_id(account, new_folder, thread_id)
+            if new_id:
+                self.db.mark_deleted(mail_id)
+            else:
+                result["note"] = "已移动，但没能在目标文件夹定位到对应记录，本地缓存按删除处理。"
+        if new_id:
+            result["new_mail_id"] = new_id
+        else:
+            self.db.mark_deleted(mail_id)
+        self.db.audit(
+            "move_mail", account, {"mail_id": mail_id, "to": destination}, result
+        )
         return result
 
     def delete(self, mail_id: str, confirm: bool = False) -> dict[str, Any]:

@@ -53,6 +53,9 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path("/data"))
     log_level: str = "INFO"
     sync_limit: int = 200
+    # 要同步的文件夹（逗号分隔，* 表示所有可选文件夹）。默认只同步收件箱，
+    # 免得不小心把归档和订阅邮件全灌进缓存。
+    sync_folders: list[str] = field(default_factory=lambda: ["INBOX"])
     accounts: dict[str, AccountConfig] = field(default_factory=dict)
     llm_base_url: str = ""
     llm_api_key: str = ""
@@ -104,6 +107,7 @@ class Settings:
             data_dir=data_dir,
             log_level=_s("LOG_LEVEL", "INFO").upper(),
             sync_limit=_i("SYNC_LIMIT", 200),
+            sync_folders=[f.strip() for f in _s("SYNC_FOLDERS", "INBOX").split(",") if f.strip()],
             accounts=accounts,
             llm_base_url=_s("LLM_BASE_URL"),
             llm_api_key=_s("LLM_API_KEY"),

@@ -203,21 +203,50 @@ class Database:
             conn.execute("UPDATE mails SET deleted = 1 WHERE id = ?", (mail_id,))
             conn.execute("DELETE FROM mails_fts WHERE mail_id = ?", (mail_id,))
 
-    def get_sync_state(self, account: str) -> str:
+    @staticmethod
+    def _state_key(account: str, folder: str) -> str:
+        # 兼容老库：INBOX 仍然用纯 account 当键，其它文件夹用 account:folder
+        return account if (folder or "INBOX") == "INBOX" else f"{account}:{folder}"
+
+    def get_sync_state(self, account: str, folder: str = "INBOX") -> str:
         with self.session() as conn:
             row = conn.execute(
-                "SELECT last_ref FROM sync_state WHERE account = ?", (account,)
+                "SELECT last_ref FROM sync_state WHERE account = ?",
+                (self._state_key(account, folder),),
             ).fetchone()
             return row["last_ref"] if row else ""
 
-    def set_sync_state(self, account: str, last_ref: str) -> None:
+    def set_sync_state(self, account: str, last_ref: str, folder: str = "INBOX") -> None:
         with self.session() as conn:
             conn.execute(
                 """INSERT INTO sync_state(account, last_ref, last_sync) VALUES (?,?,?)
                    ON CONFLICT(account) DO UPDATE SET last_ref=excluded.last_ref,
                    last_sync=excluded.last_sync""",
-                (account, last_ref, _now()),
+                (self._state_key(account, folder), last_ref, _now()),
             )
+
+    def find_mail_id(self, account: str, folder: str, thread_id: str) -> str:
+        """按 Message-ID + 文件夹找缓存里的记录（移动后用来定位新 id）。"""
+        if not thread_id:
+            return ""
+        with self.session() as conn:
+            row = conn.execute(
+                """SELECT id FROM mails
+                   WHERE account = ? AND folder = ? AND thread_id = ? AND deleted = 0
+                   ORDER BY synced_at DESC LIMIT 1""",
+                (account, folder, thread_id),
+            ).fetchone()
+            return row["id"] if row else ""
+
+    def relocate_mail(self, old_id: str, new_id: str, folder: str, raw_ref: str) -> None:
+        """邮件被移动后 UID 会变，这里把本地这条记录的 id/文件夹/引用一起挪过去。"""
+        with self.session() as conn:
+            conn.execute(
+                "UPDATE mails SET id = ?, folder = ?, raw_ref = ?, deleted = 0 WHERE id = ?",
+                (new_id, folder, raw_ref, old_id),
+            )
+            conn.execute("UPDATE mails_fts SET mail_id = ? WHERE mail_id = ?", (new_id, old_id))
+            conn.execute("UPDATE triage SET mail_id = ? WHERE mail_id = ?", (new_id, old_id))
 
     def counts(self) -> dict[str, Any]:
         with self.session() as conn:

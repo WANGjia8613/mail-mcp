@@ -27,6 +27,26 @@ from .provider_base import BaseProvider, ProviderError
 imaplib.Commands["ID"] = ("NONAUTH", "AUTH", "SELECTED")
 
 
+def imap_utf7_decode(name: str) -> str:
+    """把 IMAP 的 modified UTF-7 文件夹名解码成可读中文（RFC 3501 §5.1.3）。
+
+    QQ 邮箱里中文文件夹会显示成 &UXZO1mWHTvZZOQ- 这种，直接给用户看没法用。
+    """
+
+    def repl(match: re.Match[str]) -> str:
+        chunk = match.group(1)
+        if not chunk:
+            return "&"
+        b64 = chunk.replace(",", "/")
+        b64 += "=" * (-len(b64) % 4)
+        try:
+            return base64.b64decode(b64).decode("utf-16-be")
+        except Exception:  # noqa: BLE001 - 解不开就原样返回，别把整个列表搞崩
+            return f"&{chunk}-"
+
+    return re.sub(r"&([^-]*)-", repl, name)
+
+
 def _dh(value: Any) -> str:
     if not value:
         return ""
@@ -150,7 +170,7 @@ class QQProvider(BaseProvider):
     def _to_mail(self, uid: str, raw: bytes, seen: bool, folder: str) -> Mail:
         msg = message_from_bytes(raw)
         text = _body(msg)
-        recipients = [a for _, a in getaddresses([_dh(msg.get("To")), _dh(msg.get("Cc"))]) if a]
+        recipients = parse_addresses(msg.get("To"), msg.get("Cc"))
         return Mail(
             id=make_mail_id(self.name, folder, uid),
             account=self.name,
@@ -176,6 +196,18 @@ class QQProvider(BaseProvider):
         finally:
             self._shutdown(client)
 
+    def resolve_folder(self, wanted: str) -> str:
+        """把「可读名 / 原始名」统一解析成 IMAP 认的原始文件夹名。"""
+        if not wanted:
+            return "INBOX"
+        try:
+            for f in self.list_folders():
+                if wanted in (f["id"], f["name"]):
+                    return f["id"]
+        except Exception:  # noqa: BLE001 - 解析失败就按原样透传，让服务器报错
+            pass
+        return wanted
+
     def list_folders(self) -> list[dict[str, Any]]:
         client = self._connect()
         try:
@@ -184,8 +216,14 @@ class QQProvider(BaseProvider):
             for line in boxes or []:
                 text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
                 match = re.search(r'"([^"]+)"\s*$', text)
-                name = match.group(1) if match else text.split()[-1]
-                out.append({"name": name, "id": name})
+                raw = match.group(1) if match else text.split()[-1]
+                out.append(
+                    {
+                        "name": imap_utf7_decode(raw),   # 给人看的（中文已还原）
+                        "id": raw,                        # 给 IMAP 用的原始名
+                        "selectable": "\\NoSelect" not in text,
+                    }
+                )
             return out
         finally:
             self._shutdown(client)
@@ -198,7 +236,7 @@ class QQProvider(BaseProvider):
         """
         client = self._connect()
         try:
-            client.select(folder, readonly=True)
+            client.select(quote_mailbox(folder), readonly=True)
             typ, data = client.uid("SEARCH", "ALL")
             if typ != "OK" or not data:
                 return {}
@@ -222,11 +260,14 @@ class QQProvider(BaseProvider):
         finally:
             self._shutdown(client)
 
-    def sync(self, limit: int = 200, since_ref: str = "") -> tuple[list[Mail], str]:
+    def sync(
+        self, limit: int = 200, since_ref: str = "", folder: str = "INBOX"
+    ) -> tuple[list[Mail], str]:
         client = self._connect()
-        folder = "INBOX"
+        # 允许传可读名（中文/带空格），统一解析成服务器认的原始名
+        folder = self.resolve_folder(folder or "INBOX")
         try:
-            client.select(folder, readonly=True)
+            client.select(quote_mailbox(folder), readonly=True)
             # 用 UID SEARCH/FETCH：序列号会随删信变化，拿它当外键会在删信后指错邮件。
             typ, data = client.uid("SEARCH", "ALL")
             if typ != "OK":
@@ -272,7 +313,7 @@ class QQProvider(BaseProvider):
     def get_mail(self, raw_ref: str, folder: str = "INBOX", mail_id: str = "") -> Mail:
         client = self._connect()
         try:
-            client.select(folder or "INBOX", readonly=True)
+            client.select(quote_mailbox(folder or "INBOX"), readonly=True)
             raw, seen = self._fetch(client, raw_ref)
             if raw is None:
                 raise ProviderError("找不到这封邮件")
@@ -283,7 +324,7 @@ class QQProvider(BaseProvider):
     def list_attachments(self, raw_ref: str, folder: str, mail_id: str) -> list[AttachmentMeta]:
         client = self._connect()
         try:
-            client.select(folder or "INBOX", readonly=True)
+            client.select(quote_mailbox(folder or "INBOX"), readonly=True)
             raw = self._raw(client, raw_ref)
             return _attachments_of(message_from_bytes(raw or b""), mail_id)
         finally:
@@ -292,7 +333,7 @@ class QQProvider(BaseProvider):
     def get_attachment(self, raw_ref: str, folder: str, mail_id: str, name: str) -> Attachment:
         client = self._connect()
         try:
-            client.select(folder or "INBOX", readonly=True)
+            client.select(quote_mailbox(folder or "INBOX"), readonly=True)
             raw = self._raw(client, raw_ref)
             msg = message_from_bytes(raw or b"")
             for part in msg.walk():
@@ -312,13 +353,25 @@ class QQProvider(BaseProvider):
             self._shutdown(client)
 
     def _send_raw(self, msg: EmailMessage, bcc: list[str] | None = None) -> None:
+        rcpts = list(dict.fromkeys(_all_rcpts(msg) + (bcc or [])))
+        if not rcpts:
+            # 以前这里会一路走到 send_message(to_addrs=[])，抛 SMTPRecipientsRefused({})，
+            # 报错信息只有一对空花括号，完全看不出问题在哪。
+            raise ProviderError(
+                "发信失败：解析不到任何收件人地址（to/cc/bcc 为空或格式无法识别）。"
+            )
         try:
-            rcpts = list(dict.fromkeys(_all_rcpts(msg) + (bcc or [])))
             with smtplib.SMTP_SSL(self.cfg.smtp_host, self.cfg.smtp_port, timeout=30) as smtp:
                 smtp.login(self.cfg.address, self.cfg.auth_code)
                 smtp.send_message(msg, from_addr=self.cfg.address, to_addrs=rcpts)
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderError(f"QQ SMTP 发信失败: {exc}") from exc
+        except smtplib.SMTPAuthenticationError as exc:
+            raise ProviderError(
+                "QQ SMTP 认证失败：授权码可能已失效或不支持 SMTP，请重新生成授权码。"
+            ) from exc
+        except smtplib.SMTPRecipientsRefused as exc:
+            raise ProviderError(f"QQ SMTP 拒绝了收件人 {rcpts}: {exc.recipients}") from exc
+        except (smtplib.SMTPException, OSError) as exc:
+            raise ProviderError(f"QQ SMTP 发信失败: {type(exc).__name__}: {exc}") from exc
 
     def send(self, payload: SendPayload) -> dict[str, Any]:
         msg = EmailMessage()
@@ -348,7 +401,7 @@ class QQProvider(BaseProvider):
     def reply(self, raw_ref: str, folder: str, mail_id: str, body: str) -> dict[str, Any]:
         client = self._connect()
         try:
-            client.select(folder or "INBOX", readonly=True)
+            client.select(quote_mailbox(folder or "INBOX"), readonly=True)
             raw = self._raw(client, raw_ref)
         finally:
             self._shutdown(client)
@@ -358,7 +411,8 @@ class QQProvider(BaseProvider):
         subject = _dh(original.get("Subject")) or ""
         if not subject.lower().startswith("re:"):
             subject = "Re: " + subject
-        _, sender_addr = getaddresses([_dh(original.get("From"))])[0] if original.get("From") else ("", "")
+        _from_list = parse_addresses(original.get("From"))
+        sender_addr = _from_list[0] if _from_list else ""
         msg = EmailMessage()
         msg["From"] = formataddr((self.cfg.display_name, self.cfg.address))
         msg["To"] = sender_addr
@@ -376,7 +430,7 @@ class QQProvider(BaseProvider):
     def mark_read(self, raw_ref: str, folder: str, read: bool) -> dict[str, Any]:
         client = self._connect()
         try:
-            client.select(folder or "INBOX")
+            client.select(quote_mailbox(folder or "INBOX"))
             op = "+FLAGS" if read else "-FLAGS"
             typ, data = client.uid("STORE", raw_ref, op, "\\Seen")
             if typ != "OK":
@@ -396,16 +450,87 @@ class QQProvider(BaseProvider):
                 return name
         return None
 
-    def move(self, raw_ref: str, folder: str, destination: str) -> dict[str, Any]:
+    def _caps(self, client) -> set[str]:
+        return {str(c).upper() for c in (client.capabilities or ())}
+
+    def _expunge_uid(self, client, uid: str) -> bool:
+        r"""只删掉指定的这一封（UIDPLUS 的 UID EXPUNGE）。
+
+        不能用裸 expunge()：它会把邮箱里**所有**带 \Deleted 的邮件一起永久删掉，
+        包括用户在别的客户端上标了删除、还没来得及清的那些。
+        """
+        if "UIDPLUS" not in self._caps(client):
+            return False
+        typ, data = client.uid("EXPUNGE", uid)
+        return typ == "OK"
+
+    @staticmethod
+    def _parse_copyuid(data: Any, src_uid: str) -> str:
+        """从 COPYUID 响应里取出新 UID。
+
+        响应形如 [b'[COPYUID 10 2868 4]']，含义是 UIDVALIDITY / 源 UID 集合 / 目标 UID 集合。
+        UIDPLUS 的 MOVE 也会带这一段，比事后按 Message-ID 搜可靠得多。
+        """
+        for item in data or []:
+            text = item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item)
+            match = re.search(r"\[COPYUID \d+ ([\d:,]+) ([\d:,]+)\]", text)
+            if not match:
+                continue
+            src, dst = _expand_uid_set(match.group(1)), _expand_uid_set(match.group(2))
+            if len(src) == len(dst) and src_uid in src:
+                return dst[src.index(src_uid)]
+        return ""
+
+    def _find_uid_by_message_id(self, client, folder: str, message_id: str) -> str:
+        """移动到别的文件夹后 UID 会变，用 Message-ID 去目标文件夹把新 UID 找回来。"""
+        if not message_id:
+            return ""
+        try:
+            client.select(quote_mailbox(folder), readonly=True)
+            typ, data = client.uid("SEARCH", "HEADER", "Message-ID", f'"{message_id}"')
+            if typ != "OK" or not data or not data[0]:
+                # 有些服务器对带尖括号的搜索更敏感，退回不带宽窄匹配的写法
+                typ, data = client.uid("SEARCH", "HEADER", "Message-ID", message_id)
+            if typ == "OK" and data and data[0]:
+                return data[0].split()[-1].decode()
+        except Exception:  # noqa: BLE001 - 找不回新 UID 不算致命，退化成“本地移除”
+            pass
+        return ""
+
+    def move(
+        self, raw_ref: str, folder: str, destination: str, message_id: str = ""
+    ) -> dict[str, Any]:
+        target = self.resolve_folder(destination)
         client = self._connect()
         try:
-            client.select(folder or "INBOX")
-            typ, data = client.uid("COPY", raw_ref, destination)
+            client.select(quote_mailbox(folder or "INBOX"))
+            if "MOVE" in self._caps(client):
+                # 服务器原生支持 MOVE：一步到位，不产生 \Deleted 中间态。
+                typ, data = client.uid("MOVE", raw_ref, quote_mailbox(target))
+                if typ != "OK":
+                    raise ProviderError(f"移动到 {target} 失败: {data}")
+                new_uid = self._parse_copyuid(data, raw_ref) or self._find_uid_by_message_id(
+                    client, target, message_id
+                )
+                return {
+                    "ok": True, "moved_to": target, "method": "imap-move",
+                    "new_ref": new_uid, "new_folder": target,
+                }
+            typ, data = client.uid("COPY", raw_ref, quote_mailbox(target))
             if typ != "OK":
-                raise ProviderError(f"移动到 {destination} 失败: {data}")
+                raise ProviderError(f"移动到 {target} 失败: {data}")
             client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
-            client.expunge()
-            return {"ok": True, "moved_to": destination}
+            expunged = self._expunge_uid(client, raw_ref)
+            new_uid = self._parse_copyuid(data, raw_ref) or self._find_uid_by_message_id(
+                client, target, message_id
+            )
+            out: dict[str, Any] = {
+                "ok": True, "moved_to": target, "method": "copy+delete",
+                "new_ref": new_uid, "new_folder": target,
+            }
+            if not expunged:
+                out["note"] = "服务器不支持 UIDPLUS，原件只打了 \\Deleted 标记，未强制清除。"
+            return out
         finally:
             self._shutdown(client)
 
@@ -413,7 +538,7 @@ class QQProvider(BaseProvider):
         """Soft delete: move to the trash folder. Never expunges without a trash target."""
         client = self._connect()
         try:
-            client.select(folder or "INBOX")
+            client.select(quote_mailbox(folder or "INBOX"))
             trash = self._trash_name(client)
             if not trash:
                 client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
@@ -422,16 +547,94 @@ class QQProvider(BaseProvider):
                     "soft": True,
                     "note": "未找到回收站文件夹，仅打了 \\Deleted 标记，邮件仍在服务器上，可在网页版恢复。",
                 }
-            typ, data = client.uid("COPY", raw_ref, trash)
+            typ, data = client.uid("COPY", raw_ref, quote_mailbox(trash))
             if typ != "OK":
                 raise ProviderError(f"移入回收站失败: {data}")
             client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
-            client.expunge()
-            return {"ok": True, "moved_to": trash, "recoverable": True}
+            expunged = self._expunge_uid(client, raw_ref)
+            out: dict[str, Any] = {"ok": True, "moved_to": trash, "recoverable": True}
+            if not expunged:
+                out["note"] = "服务器不支持 UIDPLUS，原位置只打了 \\Deleted 标记；回收站里已有一份。"
+            return out
         finally:
             self._shutdown(client)
 
 
+def _expand_uid_set(value: str) -> list[str]:
+    """把 "4,7:9" 这种 UID 集合展开成 ['4','7','8','9']。"""
+    out: list[str] = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            lo, hi = part.split(":", 1)
+            try:
+                out.extend(str(n) for n in range(int(lo), int(hi) + 1))
+            except ValueError:
+                continue
+        else:
+            out.append(part)
+    return out
+
+
+def imap_utf7_encode(name: str) -> str:
+    """把中文文件夹名编码成 IMAP 的 modified UTF-7。
+
+    imaplib 只接受 ASCII 参数，直接把「其他文件夹/邮件归档」丢进去会抛
+    UnicodeEncodeError: 'ascii' codec can't encode characters。服务器返回的
+    原始名本来就是这种编码，只有用户手写中文名时才需要转。
+    """
+    out: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if not buf:
+            return
+        raw = "".join(buf).encode("utf-16-be")
+        b64 = base64.b64encode(raw).decode().rstrip("=").replace("/", ",")
+        out.append(f"&{b64}-")
+        buf.clear()
+
+    for ch in name:
+        if 0x20 <= ord(ch) <= 0x7E:
+            flush()
+            out.append("&&" if ch == "&" else ch)
+        else:
+            buf.append(ch)
+    flush()
+    return "".join(out)
+
+
+def quote_mailbox(name: str) -> str:
+    """把文件夹名包成 IMAP 能接受的 quoted-string。
+
+    imaplib 的 select/copy/store 都不会替我们加引号，
+    名字里带空格（QQ 的 "Deleted Messages"）或中文斜杠层级时服务器会直接 BAD。
+    """
+    if not name:
+        return "INBOX"
+    if any(ord(ch) > 0x7E for ch in name):
+        # imaplib 只吃 ASCII，中文名必须先转 modified UTF-7
+        name = imap_utf7_encode(name)
+    if re.fullmatch(r"[A-Za-z0-9.&_\-]+", name):   # 纯 atom，无需引号
+        return name
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def parse_addresses(*values: Any) -> list[str]:
+    """解析地址列表。
+
+    坑：Python 3.12 起 getaddresses 走严格解析（CVE-2023-27043 的修复），
+    一旦传入空字符串，可能整个字段被判定为非法、直接把所有地址吞掉——
+    实测 getaddresses(["a@b.com", "", ""]) 返回 [('', '')]，收件人为空。
+    所以这里必须先把空值过滤掉再解析。
+    """
+    cleaned = [v for v in (str(x).strip() if x else "" for x in values) if v]
+    if not cleaned:
+        return []
+    return [addr for _, addr in getaddresses(cleaned) if addr]
+
+
 def _all_rcpts(msg: EmailMessage) -> list[str]:
-    values = [str(msg.get(h) or "") for h in ("To", "Cc", "Bcc")]
-    return [addr for _, addr in getaddresses(values) if addr]
+    return parse_addresses(msg.get("To"), msg.get("Cc"), msg.get("Bcc"))

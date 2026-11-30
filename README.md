@@ -70,6 +70,10 @@ docker compose up -d --build
 docker compose logs -f mail-mcp
 ```
 
+**同步哪些文件夹**：`.env` 的 `SYNC_FOLDERS` 默认只有 `INBOX`。填 `*` 会同步所有可选文件夹
+（QQ 的「其他文件夹/邮件归档」「QQ邮件订阅」这些也会进缓存，缓存会变大）；
+也可以手写可读名，逗号分隔，例如 `INBOX,其他文件夹/邮件归档`。
+
 **端口只留在本机／局域网**：compose 默认把 8787/8788 绑在 `127.0.0.1`，不要映射到公网，也不要挂到 Cloudflare Tunnel。邮箱服务没必要对外。要在别的设备上开 Web 工作台，把 `.env` 的 `BIND_IP` 改成 `0.0.0.0` 或 NAS 内网 IP。
 
 ### 一次性 Outlook 授权（二选一）
