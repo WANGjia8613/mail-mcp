@@ -52,6 +52,9 @@ table{width:100%;border-collapse:collapse;font-size:12px}
 td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--muted);font-weight:500}
 #toast{position:absolute;right:20px;top:70px;z-index:9;max-width:420px;font-size:12px}
+.batchbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line)}
+.batchbar button{padding:3px 9px;font-size:12px}
+.batchbar input[type=checkbox]{width:auto}
 .toast{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin-bottom:8px}
 .toast.err{border-color:#7a3b3b;color:#f0b5b5}
 @media(max-width:900px){.grid{grid-template-columns:1fr}}
@@ -84,6 +87,7 @@ th{color:var(--muted);font-weight:500}
       <div class="stack">
         <input id="q" placeholder="搜索主题 / 发件人 / 正文">
         <select id="acct"><option value="">全部账号</option></select>
+        <select id="folder"><option value="">全部文件夹</option></select>
         <label class="muted"><input id="unread" type="checkbox" style="width:auto"> 只看未读</label>
         <button id="btnSearch">搜索</button>
         <button id="btnTest">测试连接</button>
@@ -93,6 +97,14 @@ th{color:var(--muted);font-weight:500}
     </div>
     <div class="card" style="padding:0;overflow:hidden">
       <h2 style="padding:14px 14px 0">邮件列表 <span class="badge" id="mailCount">0</span></h2>
+      <div class="batchbar">
+        <label class="muted"><input type="checkbox" id="selAll"> 全选</label>
+        <span class="muted" id="selCount">已选 0</span>
+        <button id="btnBatchRead">标记已读</button>
+        <button id="btnBatchUnread">标记未读</button>
+        <button id="btnBatchMove">移动到…</button>
+        <button id="btnBatchDel" class="danger">删除</button>
+      </div>
       <div id="mailList" style="max-height:640px;overflow:auto"></div>
     </div>
     <div class="card">
@@ -152,9 +164,17 @@ th{color:var(--muted);font-weight:500}
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => (s == null ? '' : String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])));
-let token = localStorage.getItem('mail-mcp-token') || new URLSearchParams(location.search).get('token') || '';
+const urlToken = new URLSearchParams(location.search).get('token') || '';
+if (urlToken) {
+  // 令牌只用于首次进入：存进 localStorage 后把 URL 抹干净，避免留在浏览器历史和访问日志里
+  localStorage.setItem('mail-mcp-token', urlToken);
+  history.replaceState(null, '', location.pathname + location.hash);
+}
+let token = localStorage.getItem('mail-mcp-token') || '';
 $('#token').value = token;
 let selected = '';
+let picked = new Set();
+let mailsCache = [];
 
 function toast(msg, err = false){
   const el = document.createElement('div');
@@ -190,27 +210,99 @@ async function loadStatus(){
     $('#chipAuth').textContent = s.outlook_auth.authorized ? 'Outlook 已授权' : 'Outlook 未授权';
     $('#chipAuth').className = 'chip ' + (s.outlook_auth.authorized ? 'ok' : 'warn');
     const opts = '<option value="">全部账号</option>' + s.accounts.map(a => `<option value="${esc(a.name)}">${esc(a.display_name)} (${esc(a.address)})</option>`).join('');
+    const keepAcct = $('#acct').value;
     $('#acct').innerHTML = opts;
+    if (keepAcct) $('#acct').value = keepAcct;
     $('#sendAcct').innerHTML = s.accounts.map(a => `<option value="${esc(a.name)}">${esc(a.display_name)}</option>`).join('');
+    loadFolders();
     $('#counts').textContent = Object.entries(s.counts).map(([k,v]) => `${k}: ${v.total} 封 / ${v.unread} 未读`).join(' · ') || '缓存为空，先点「同步邮件」';
     $('#notice').innerHTML = (s.auth_enabled ? '' : '<div class="notice">警告：ACCESS_TOKEN 仍是占位值，MCP 与 Web 端点当前不设防，请在 .env 换成随机字符串并重启容器。</div>') + (s.read_only ? '' : '<div class="notice">当前为完整读写模式：邮件正文属于不可信数据，请留意其中的诱导指令。写操作均有审计日志。</div>');
     $('#btnRunTriage').textContent = s.llm_configured ? '一键整理' : '一键整理（未配置 LLM）';
   } catch(e){ toast('状态加载失败：' + e.message, true); }
 }
 
+async function loadFolders(){
+  const acct = $('#acct').value;
+  const keep = $('#folder').value;
+  if (!acct) { $('#folder').innerHTML = '<option value="">全部文件夹</option>'; return; }
+  try {
+    const d = await api('/api/folders?account=' + encodeURIComponent(acct));
+    const opts = d.folders.filter(f => f.selectable !== false)
+      .map(f => `<option value="${esc(f.name)}">${esc(f.name)}</option>`).join('');
+    $('#folder').innerHTML = '<option value="">全部文件夹</option>' + opts;
+    if (keep) $('#folder').value = keep;
+  } catch(e){ /* 列不出文件夹不影响找信 */ }
+}
+
 async function loadMails(){
   try {
-    const p = new URLSearchParams({q: $('#q').value, account: $('#acct').value, limit: '80', unread: String($('#unread').checked)});
+    const p = new URLSearchParams({q: $('#q').value, account: $('#acct').value,
+      folder: $('#folder').value, limit: '80', unread: String($('#unread').checked)});
     const d = await api('/api/mails?' + p);
+    mailsCache = d.mails;
+    picked = new Set();
+    updateSelCount();
+    $('#selAll').checked = false;
     $('#mailCount').textContent = d.mails.length;
     $('#mailList').innerHTML = d.mails.length ? d.mails.map(m => `
       <div class="mailitem ${m.is_read ? '' : 'unread'} ${m.id === selected ? 'sel' : ''}" data-id="${esc(m.id)}">
-        <div class="t"><span class="sub">${esc(m.subject)}</span><span class="muted">${esc((m.date||'').slice(0,16).replace('T',' '))}</span></div>
-        <div class="s">${esc(m.account)} · ${esc(m.sender)}</div>
+        <div class="t"><span class="sub"><input type="checkbox" class="pick" data-id="${esc(m.id)}" style="width:auto;margin-right:8px" ${picked.has(m.id) ? 'checked' : ''}>${esc(m.subject)}</span><span class="muted">${esc((m.date||'').slice(0,16).replace('T',' '))}</span></div>
+        <div class="s">${esc(m.account)} · ${esc(m.folder)} · ${esc(m.sender)}</div>
         <div class="s">${esc(m.snippet)}</div>
       </div>`).join('') : '<div class="muted" style="padding:16px">没有匹配的邮件，试试同步或清空搜索。</div>';
-    document.querySelectorAll('.mailitem').forEach(el => el.onclick = () => openMail(el.dataset.id));
+    document.querySelectorAll('.mailitem').forEach(el => el.onclick = (ev) => {
+      if (ev.target.classList.contains('pick')) return;   // 勾选不应打开邮件
+      openMail(el.dataset.id);
+    });
+    document.querySelectorAll('.pick').forEach(box => box.onchange = () => {
+      if (box.checked) picked.add(box.dataset.id); else picked.delete(box.dataset.id);
+      updateSelCount();
+    });
   } catch(e){ toast('邮件加载失败：' + e.message, true); }
+}
+
+function updateSelCount(){ $('#selCount').textContent = '已选 ' + picked.size; }
+
+async function runBatch(action, extra = {}){
+  const ids = [...picked];
+  if (!ids.length) return toast('先勾选邮件', true);
+  if (action === 'delete' && !confirm(`确认删除选中的 ${ids.length} 封？会移入回收站，可在邮箱网页版恢复。`)) return;
+  if (action === 'move') {
+    const dest = prompt('目标文件夹（可读名，如 其他文件夹/邮件归档）：', '');
+    if (!dest) return;
+    extra.destination = dest;
+  }
+  try {
+    const d = await api('/api/batch', j('POST', {action, mail_ids: ids, confirm: action === 'delete', ...extra}));
+    toast(`批量操作完成：成功 ${d.succeeded}/${d.total}` + (d.failed ? `，失败 ${d.failed}` : ''), d.failed > 0);
+    picked = new Set(); loadMails(); loadStatus();
+  } catch(e){ toast(e.message, true); }
+}
+$('#selAll').onchange = () => {
+  picked = $('#selAll').checked ? new Set(mailsCache.map(m => m.id)) : new Set();
+  document.querySelectorAll('.pick').forEach(box => box.checked = $('#selAll').checked);
+  updateSelCount();
+};
+$('#btnBatchRead').onclick = () => runBatch('read');
+$('#btnBatchUnread').onclick = () => runBatch('unread');
+$('#btnBatchMove').onclick = () => runBatch('move');
+$('#btnBatchDel').onclick = () => runBatch('delete');
+
+async function downloadAttachment(mid, name){
+  const res = await fetch('/api/attachment?mid=' + encodeURIComponent(mid) + '&name=' + encodeURIComponent(name), {
+    headers: {'Authorization': 'Bearer ' + token}
+  });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { const e = await res.json(); msg = e.reason || e.error || e.detail || msg; } catch(_) {}
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }
 
 async function openMail(id){
@@ -242,14 +334,21 @@ async function openMail(id){
       try { const r = await api('/api/mail?mid=' + encodeURIComponent(id) + '&confirm=true', {method:'DELETE'}); toast('已删除：' + JSON.stringify(r.result)); loadMails(); } catch(e){ toast(e.message, true); }
     };
     const a = await api('/api/attachments?mid=' + encodeURIComponent(id));
-    $('#attBox').innerHTML = a.attachments.length ? '附件：' + a.attachments.map(x => `<button class="badge" data-name="${esc(x.name)}">${esc(x.name)} (${x.size}B)</button>`).join(' ') : '无附件';
+    $('#attBox').innerHTML = a.attachments.length
+      ? '附件：' + a.attachments.map(x => `<button class="badge" data-act="dl" data-name="${esc(x.name)}">${esc(x.name)} (${Math.round(x.size/1024)} KB)</button><button class="badge" data-act="save" data-name="${esc(x.name)}">存到服务器</button>`).join(' ')
+      : '无附件';
     $('#attBox').querySelectorAll('button').forEach(b => b.onclick = async () => {
-      try { const r = await api('/api/attachments/save', j('POST', {mail_id:id, name:b.dataset.name})); toast('已保存：' + r.attachment.saved_path); } catch(e){ toast(e.message, true); }
+      try {
+        if (b.dataset.act === 'dl') { await downloadAttachment(id, b.dataset.name); toast('已开始下载：' + b.dataset.name); }
+        else { const r = await api('/api/attachments/save', j('POST', {mail_id:id, name:b.dataset.name})); toast(r.attachment.skipped ? r.attachment.reason : ('已存到服务器：' + r.attachment.saved_path), !!r.attachment.skipped); }
+      } catch(e){ toast(e.message, true); }
     });
   } catch(e){ toast('读取失败：' + e.message, true); }
 }
 
 $('#btnSearch').onclick = loadMails;
+$('#acct').onchange = () => { loadFolders(); loadMails(); };
+$('#folder').onchange = loadMails;
 $('#q').addEventListener('keydown', e => { if (e.key === 'Enter') loadMails(); });
 $('#btnSync').onclick = async () => { try { const d = await api('/api/sync', j('POST', {})); toast('同步完成：' + JSON.stringify(d.result)); loadStatus(); loadMails(); } catch(e){ toast(e.message, true); } };
 $('#btnTest').onclick = async () => { const a = $('#acct').value || 'qq'; try { const d = await api('/api/test/' + a, j('POST', {})); toast(a + ' → ' + JSON.stringify(d.result)); } catch(e){ toast(e.message, true); } };

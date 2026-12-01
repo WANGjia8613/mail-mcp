@@ -309,13 +309,18 @@ class Database:
                 fixed += 1
             return fixed
 
-    def counts(self) -> dict[str, Any]:
+    def counts(self, accounts: list[str] | None = None) -> dict[str, Any]:
+        """缓存统计。传 accounts 时，没有邮件的账号也会带上 0，
+        否则 Web 上“缓存统计”会直接缺一块，看起来像坏了。"""
         with self.session() as conn:
             rows = conn.execute(
                 "SELECT account, COUNT(*) AS n, SUM(CASE WHEN is_read=0 THEN 1 ELSE 0 END) AS unread "
                 "FROM mails WHERE deleted=0 GROUP BY account"
             ).fetchall()
-            return {r["account"]: {"total": r["n"], "unread": r["unread"] or 0} for r in rows}
+            out = {r["account"]: {"total": r["n"], "unread": r["unread"] or 0} for r in rows}
+        for name in accounts or []:
+            out.setdefault(name, {"total": 0, "unread": 0})
+        return out
 
     def save_triage(
         self, results: list[dict[str, Any]], model: str = "openclaw"

@@ -23,7 +23,7 @@ mail-mcp/
 ├── .env.example             配置模板（不含任何真实凭据）
 ├── openclaw.example.json    OpenClaw 配置片段
 ├── requirements.txt         依赖清单
-├── tests/test_core.py       42 个离线单元测试（不联网、不碰真实邮箱）
+├── tests/test_core.py       49 个离线单元测试（不联网、不碰真实邮箱）
 └── app/                     全部源码 + 单文件 Web 工作台
 ```
 
@@ -192,7 +192,9 @@ docker exec -it <openclaw容器名> openclaw mcp set mail '{"url":"http://mail-m
 - [ ] `cli status` 里 QQ 与 Outlook 都是 `ok: true`
 - [ ] `cli sync` 后 Web 页有邮件
 - [ ] `openclaw mcp probe mail --json` 能列出 20 个工具
-- [ ] `python -m unittest discover -s tests` 全部通过（离线自检）
+- [ ] `python -m unittest discover -s tests` 全部通过（离线自检，当前 49 个）
+- [ ] `docker top mail-mcp` 里进程用户是 `10001`（不是 root）
+- [ ] Web 页勾选几封 → 「标记已读」返回成功计数；选文件夹能筛出对应邮件
 - [ ] `cli sync` 返回里的 `pruned` 是 0 或小数字（不为 0 说明缓存里原本有多余记录，已被对账清掉）
 - [ ] OpenClaw 对话「找一下最近的邮件」有结果
 

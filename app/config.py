@@ -56,6 +56,9 @@ class Settings:
     # 要同步的文件夹（逗号分隔，* 表示所有可选文件夹）。默认只同步收件箱，
     # 免得不小心把归档和订阅邮件全灌进缓存。
     sync_folders: list[str] = field(default_factory=lambda: ["INBOX"])
+    # 单个附件的体积上限（MB）。QQ/Outlook 那边单个附件可能很大，
+    # 直接落盘会把数据盘写满，所以超过上限就不保存，只返回元信息。
+    max_attachment_mb: int = 50
     accounts: dict[str, AccountConfig] = field(default_factory=dict)
     llm_base_url: str = ""
     llm_api_key: str = ""
@@ -111,6 +114,7 @@ class Settings:
             log_level=_s("LOG_LEVEL", "INFO").upper(),
             sync_limit=_i("SYNC_LIMIT", 200),
             sync_folders=[f.strip() for f in _s("SYNC_FOLDERS", "INBOX").split(",") if f.strip()],
+            max_attachment_mb=_i("MAX_ATTACHMENT_MB", 50),
             accounts=accounts,
             llm_base_url=_s("LLM_BASE_URL"),
             llm_api_key=_s("LLM_API_KEY"),

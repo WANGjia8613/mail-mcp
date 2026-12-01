@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # 全部依赖都从仓库自带的 wheels/ 装：不联网、版本与离线镜像完全一致
+      - name: Install deps (offline wheels)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-index --find-links=wheels -c constraints.txt -r requirements.txt
+
+      - name: Compile check
+        run: python -m compileall -q app tests
+
+      - name: Unit tests (offline, no real mailbox)
+        env:
+          DATA_DIR: ${{ runner.temp }}/mailmcp-data
+        run: python -m unittest discover -s tests -v

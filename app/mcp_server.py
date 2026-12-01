@@ -5,6 +5,7 @@ import functools
 from typing import Any, Callable
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from . import triage
@@ -36,8 +37,13 @@ def safe(fn: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return fn(*args, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - keep the MCP session alive
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        except ToolError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 统一转成协议级错误
+            # 以前只返回 {"ok": false}，MCP 层依旧当成调用成功，
+            # 模型得自己读字段才知道失败。这里改成 ToolError，
+            # 客户端会收到 isError=true，错误信息仍是人可读的。
+            raise ToolError(f"{type(exc).__name__}: {exc}") from exc
 
     return wrapper
 

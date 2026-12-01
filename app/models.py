@@ -40,7 +40,9 @@ class Mail:
 
     def to_dict(self, full: bool = False) -> dict[str, Any]:
         d = asdict(self)
-        d["recipients"] = ", ".join(self.recipients)
+        # recipients 统一保持 list：缓存命中与未命中必须同构，
+        # 以前这里 join 成逗号串，与数据库路径不一致，调用方得写两套兼容。
+        d["recipients"] = list(self.recipients)
         if not full:
             d.pop("body_text", None)
             d.pop("raw_ref", None)

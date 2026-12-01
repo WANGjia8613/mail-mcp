@@ -206,9 +206,19 @@ class MailService:
             "content_type": att.content_type,
             "size": att.size,
         }
+        cap = int(self.settings.max_attachment_mb or 0) * 1024 * 1024
+        if cap and att.size > cap:
+            out["skipped"] = True
+            out["reason"] = (
+                f"附件 {att.size} 字节超过上限 {self.settings.max_attachment_mb} MB"
+                "（MAX_ATTACHMENT_MB，可在 .env 调大），未保存。"
+            )
+            self.db.audit("get_attachment", mail_id.split(":", 1)[0], {"name": name}, out)
+            return out
         if save_to_disk and att.content_base64:
             safe = re.sub(r"[^\w.\-()\u4e00-\u9fff]", "_", att.name)[:120]
             target = self.settings.attachment_dir / f"{re.sub(r'[^A-Za-z0-9_-]', '_', mail_id)[-40:]}_{safe}"
+            target.parent.mkdir(parents=True, exist_ok=True)   # 数据卷被手动清过时也能自愈
             target.write_bytes(base64.b64decode(att.content_base64))
             out["saved_path"] = str(target)
             out["note"] = "附件仅保存为文件，不会自动打开或执行。"
@@ -298,6 +308,9 @@ class MailService:
 
     def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
         return self.db.audit_log(limit)
+
+    def counts(self) -> dict[str, Any]:
+        return self.db.counts(list(self.providers))
 
 
 def _safe_list(value: Any) -> list[str]:

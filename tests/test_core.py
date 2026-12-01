@@ -12,7 +12,7 @@ from app import triage
 from app.config import QQAccount, OutlookAccount, Settings
 from app.db import Database
 from app.imap_name import imap_utf7_decode
-from app.models import Mail, SendPayload, make_mail_id, parse_mail_id
+from app.models import Attachment, Mail, SendPayload, make_mail_id, parse_mail_id
 from app.provider_base import BaseProvider, ProviderError
 from app.provider_graph import GraphProvider
 from app.provider_qq import (
@@ -54,6 +54,7 @@ class FakeProvider(BaseProvider):
         self.read_state_map: dict[str, dict[str, bool]] = {}
         self.folder_override: dict[str, str] = {}
         self.move_returns: dict[str, Any] = {}
+        self.attachment: Attachment | None = None
 
     def test_connection(self) -> dict[str, Any]:
         return {"ok": True, "account": self.name, "inbox_count": len(self.server["INBOX"])}
@@ -83,6 +84,8 @@ class FakeProvider(BaseProvider):
         return []
 
     def get_attachment(self, raw_ref: str, folder: str, mail_id: str, name: str):
+        if self.attachment is not None:
+            return self.attachment
         raise ProviderError("附件不存在")
 
     def send(self, payload: SendPayload) -> dict[str, Any]:
@@ -123,6 +126,16 @@ def make_service(*, read_only: bool = False, folders: list[str] | None = None):
     fake = FakeProvider()
     svc.providers = {"fake": fake}
     return svc, fake, db
+
+
+class ModelTest(unittest.TestCase):
+    def test_to_dict_keeps_recipients_as_list(self) -> None:
+        # 缓存命中返回 list，未命中走 provider 也必须是 list，否则调用方要写两套兼容
+        d = make_mail("1").to_dict(full=True)
+        self.assertIsInstance(d["recipients"], list)
+        self.assertEqual(d["recipients"], ["c@d.com"])
+        self.assertIn("body_text", d)
+        self.assertNotIn("body_text", make_mail("1").to_dict())
 
 
 class MailIdTest(unittest.TestCase):
@@ -194,6 +207,10 @@ class DatabaseTest(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = temp_settings()
         self.db = Database(self.cfg.db_path)
+
+    def test_counts_includes_zero_account(self) -> None:
+        self.assertEqual(self.db.counts(["qq"])["qq"], {"total": 0, "unread": 0})
+        self.assertNotIn("qq", self.db.counts())
 
     def test_upsert_and_counts(self) -> None:
         self.db.upsert_mails([make_mail("1"), make_mail("2", read=True)])
@@ -305,6 +322,27 @@ class ServiceSyncTest(unittest.TestCase):
 
 
 class ServiceWriteTest(unittest.TestCase):
+    def test_attachment_size_cap(self) -> None:
+        svc, fake, db = make_service()
+        fake.attachment = Attachment(
+            mail_id="x", name="big.bin", content_type="application/octet-stream",
+            size=80 * 1024 * 1024, content_base64="aGk=",
+        )
+        out = svc.get_attachment(make_mail_id("fake", "INBOX", "1"), "big.bin")
+        self.assertTrue(out.get("skipped"))
+        self.assertIn("MAX_ATTACHMENT_MB", out["reason"])
+        self.assertNotIn("saved_path", out)
+
+    def test_attachment_under_cap_saves(self) -> None:
+        svc, fake, db = make_service()
+        fake.attachment = Attachment(
+            mail_id="x", name="small.txt", content_type="text/plain",
+            size=2, content_base64="aGk=",
+        )
+        out = svc.get_attachment(make_mail_id("fake", "INBOX", "1"), "small.txt")
+        self.assertNotIn("skipped", out)
+        self.assertTrue(out.get("saved_path"))
+
     def test_move_relocates_with_new_ref(self) -> None:
         svc, fake, db = make_service()
         fake.server["INBOX"] = [make_mail("1")]
@@ -390,6 +428,24 @@ class TriageTest(unittest.TestCase):
     def test_apply_rejects_bad_json(self) -> None:
         out = triage.apply(self.db, "not json")
         self.assertFalse(out["ok"])
+
+    def test_apply_clamps_category_and_priority(self) -> None:
+        mid = make_mail_id("fake", "INBOX", "1")
+        out = triage.apply(self.db, json.dumps({"results": [{
+            "mail_id": mid, "category": "法律", "priority": 99, "summary": "x",
+            "action_items": "先看附件\n再回电",
+        }]}, ensure_ascii=False))
+        self.assertTrue(out["ok"])
+        item = out["board"]["categories"]["其他"][0]
+        self.assertEqual(item["priority"], 5)
+        self.assertEqual(item["action_items"], ["先看附件", "再回电"])
+
+    def test_apply_clamps_low_priority(self) -> None:
+        mid = make_mail_id("fake", "INBOX", "2")
+        out = triage.apply(self.db, json.dumps({"results": [
+            {"mail_id": mid, "category": "个人", "priority": -3, "summary": "x"}
+        ]}))
+        self.assertEqual(out["board"]["categories"]["个人"][0]["priority"], 1)
 
     def test_apply_reports_skipped(self) -> None:
         out = triage.apply(self.db, json.dumps({"results": [

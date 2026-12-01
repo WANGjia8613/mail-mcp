@@ -57,11 +57,42 @@ def normalize_results(raw: Any) -> list[dict[str, Any]]:
     return [item for item in raw if isinstance(item, dict) and (item.get("mail_id") or item.get("id"))]
 
 
+def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
+    """把模型给的字段夹回合法范围。
+
+    模型偶尔会给出 99 优先级、自创分类（比如“法律”），直接入库会让看板
+    多出一个奇怪的列，而且排序会乱。分类不在白名单就归“其他”，优先级夹到 1-5。
+    """
+    category = str(item.get("category") or "").strip()
+    if category not in CATEGORIES:
+        category = "其他"
+    try:
+        priority = int(item.get("priority") or 3)
+    except (TypeError, ValueError):
+        priority = 3
+    priority = max(1, min(5, priority))
+    actions = item.get("action_items") or []
+    if isinstance(actions, str):
+        actions = [a.strip() for a in actions.split("\n") if a.strip()]
+    if not isinstance(actions, list):
+        actions = []
+    actions = [str(a).strip()[:300] for a in actions if str(a).strip()]
+    return {
+        "mail_id": str(item.get("mail_id") or item.get("id") or ""),
+        "category": category,
+        "priority": priority,
+        "summary": str(item.get("summary") or "")[:1000],
+        "action_items": actions,
+        "needs_reply": bool(item.get("needs_reply")),
+    }
+
+
 def apply(db: Database, raw: Any, model: str = "openclaw") -> dict[str, Any]:
     try:
         results = normalize_results(raw)
     except (ValueError, json.JSONDecodeError) as exc:
         return {"ok": False, "error": f"结果不是合法 JSON: {exc}"}
+    results = [normalize_item(item) for item in results]
     saved = db.save_triage(results, model=model)
     db.audit("ai_triage_apply", model, {"count": len(results)}, saved)
     return {
