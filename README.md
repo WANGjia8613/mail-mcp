@@ -153,13 +153,17 @@ openclaw mcp tools mail --include 'list_accounts,sync_mail,list_folders,search_m
 
 | 分组 | 工具 | 说明 |
 |---|---|---|
-| 账号 | `list_accounts` / `test_connection` / `sync_mail` / `list_folders` | 状态、连通性、增量同步、文件夹 |
+| 账号 | `list_accounts` / `test_connection` / `sync_mail` / `list_folders` | 状态、连通性（`test_connection` 不传账号就逐个测）、增量同步 + 对账、文件夹 |
 | 读取 | `search_mail` / `get_mail` / `list_attachments` / `get_attachment` | 跨账号搜索、读全文（HTML 已转纯文本）、附件只下载到数据卷 |
 | 写入 | `send_mail` / `reply_mail` / `mark_read` / `move_mail` / `delete_mail` | 发信、回复（自动带 In-Reply-To）、标记、移动、删除；`delete_mail` 必须 `confirm=true` |
 | AI 整理 | `ai_triage_prepare` / `ai_triage_apply` / `get_triage_board` / `run_ai_triage` | 取待整理 → 回写结果 → 看板；`run_ai_triage` 走服务端可选 LLM |
 | 运维 | `outlook_auth_start` / `outlook_auth_status` / `audit_log` | 设备码授权、状态、审计日志 |
 
 工具返回的邮件 `id` 形如 `qq:<base64>` 或 `outlook:<base64>`，后续 `get_mail` / `reply_mail` / `delete_mail` 直接复用这个 id。
+
+> 缓存对账：`sync_mail` 除了拉新邮件，还会用服务器当前的全量 UID 清单校正本地缓存——
+> 在手机/网页版删掉的邮件会被从缓存移除（返回值里的 `pruned`）。
+> 缓存里的文件夹名一律是可读名（中文已还原），所以 `search_mail(folder="其他文件夹/邮件归档")` 这种写法能直接匹配。
 
 ---
 

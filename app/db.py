@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .models import Mail
+from .models import Mail, make_mail_id
 
 
 def _now() -> str:
@@ -203,6 +203,32 @@ class Database:
             conn.execute("UPDATE mails SET deleted = 1 WHERE id = ?", (mail_id,))
             conn.execute("DELETE FROM mails_fts WHERE mail_id = ?", (mail_id,))
 
+    def prune_missing(
+        self, account: str, folder: str, uids: set[str], older_than: str = ""
+    ) -> int:
+        """把服务器上已经不存在的邮件在本地标记为删除。
+
+        只做增量同步永远不会发现「在别的客户端删掉的信」，本地缓存会越攒越多，
+        表现为 Web 上显示 87 封、实际只有 85 封。这里用一次 UID SEARCH ALL 的结果
+        做对账；older_than 用来避免把本轮同步刚写进去的新记录误判。
+        """
+        if uids is None:
+            return 0
+        pruned = 0
+        with self.session() as conn:
+            sql = "SELECT id, raw_ref FROM mails WHERE account = ? AND folder = ? AND deleted = 0"
+            args: list[Any] = [account, folder]
+            if older_than:
+                sql += " AND (synced_at IS NULL OR synced_at <= ?)"
+                args.append(older_than)
+            rows = conn.execute(sql, args).fetchall()
+            gone = [r["id"] for r in rows if str(r["raw_ref"] or "") not in uids]
+            for mail_id in gone:
+                conn.execute("UPDATE mails SET deleted = 1 WHERE id = ?", (mail_id,))
+                conn.execute("DELETE FROM mails_fts WHERE mail_id = ?", (mail_id,))
+            pruned = len(gone)
+        return pruned
+
     @staticmethod
     def _state_key(account: str, folder: str) -> str:
         # 兼容老库：INBOX 仍然用纯 account 当键，其它文件夹用 account:folder
@@ -248,6 +274,41 @@ class Database:
             conn.execute("UPDATE mails_fts SET mail_id = ? WHERE mail_id = ?", (new_id, old_id))
             conn.execute("UPDATE triage SET mail_id = ? WHERE mail_id = ?", (new_id, old_id))
 
+    def normalize_folder_labels(self, decode) -> int:
+        """把历史缓存里的 IMAP 原始文件夹名（&UXZO...-）改写成可读名。
+
+        mail_id 里编码了文件夹，所以改名要连 id、FTS 索引、triage 关联一起重建，
+        否则对齐后会出现「同封信两条记录」或者看板指着个不存在的 id。
+        """
+        with self.session() as conn:
+            rows = conn.execute(
+                "SELECT id, account, folder, raw_ref FROM mails WHERE folder LIKE '%&%'"
+            ).fetchall()
+            fixed = 0
+            for row in rows:
+                new_folder = decode(str(row["folder"]))
+                if new_folder == row["folder"]:
+                    continue
+                new_id = make_mail_id(row["account"], new_folder, str(row["raw_ref"] or ""))
+                clash = conn.execute("SELECT 1 FROM mails WHERE id = ?", (new_id,)).fetchone()
+                if clash:
+                    # 已经在用可读名了：旧记录直接作废，避免重复
+                    conn.execute("UPDATE mails SET deleted = 1 WHERE id = ?", (row["id"],))
+                    conn.execute("DELETE FROM mails_fts WHERE mail_id = ?", (row["id"],))
+                else:
+                    conn.execute(
+                        "UPDATE mails SET id = ?, folder = ? WHERE id = ?",
+                        (new_id, new_folder, row["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE mails_fts SET mail_id = ? WHERE mail_id = ?", (new_id, row["id"])
+                    )
+                    conn.execute(
+                        "UPDATE triage SET mail_id = ? WHERE mail_id = ?", (new_id, row["id"])
+                    )
+                fixed += 1
+            return fixed
+
     def counts(self) -> dict[str, Any]:
         with self.session() as conn:
             rows = conn.execute(
@@ -256,7 +317,30 @@ class Database:
             ).fetchall()
             return {r["account"]: {"total": r["n"], "unread": r["unread"] or 0} for r in rows}
 
-    def save_triage(self, results: list[dict[str, Any]], model: str = "openclaw") -> int:
+    def save_triage(
+        self, results: list[dict[str, Any]], model: str = "openclaw"
+    ) -> dict[str, Any]:
+        """写入 AI 整理结果；只接受本地确实存在的 mail_id，防止模型编造 id。"""
+        items = [
+            item
+            for item in results
+            if str(item.get("mail_id") or item.get("id") or "").strip()
+        ]
+        if not items:
+            return {"saved": 0, "skipped": []}
+        wanted = {str(i.get("mail_id") or i.get("id")) for i in items}
+        with self.session() as conn:
+            placeholders = ",".join("?" * len(wanted))
+            known = {
+                r["id"]
+                for r in conn.execute(
+                    f"SELECT id FROM mails WHERE id IN ({placeholders})", list(wanted)
+                ).fetchall()
+            }
+        unknown = sorted(wanted - known)
+        results = [
+            i for i in items if str(i.get("mail_id") or i.get("id")) in known
+        ]
         with self.session() as conn:
             for item in results:
                 mail_id = str(item.get("mail_id") or item.get("id") or "")
@@ -285,14 +369,15 @@ class Database:
                         _now(),
                     ),
                 )
-            return len(results)
+            saved = len(results)
+        return {"saved": saved, "skipped": unknown}
 
     def triage_board(self, limit: int = 100) -> dict[str, Any]:
         with self.session() as conn:
             rows = conn.execute(
                 """SELECT t.*, m.subject, m.sender, m.date, m.account
-                   FROM triage t LEFT JOIN mails m ON m.id = t.mail_id
-                   WHERE m.deleted = 0 OR m.deleted IS NULL
+                   FROM triage t JOIN mails m ON m.id = t.mail_id
+                   WHERE m.deleted = 0
                    ORDER BY t.priority ASC, m.date DESC LIMIT ?""",
                 (max(1, min(int(limit or 100), 500)),),
             ).fetchall()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 
 import uvicorn
 from starlette.responses import Response
@@ -27,7 +28,7 @@ class BearerGuard:
                 for k, v in scope.get("headers", [])
             }
             supplied = headers.get("authorization", "").removeprefix("Bearer ").strip()
-            if supplied != self.token:
+            if not hmac.compare_digest(supplied, self.token):
                 response = Response("Unauthorized", status_code=401, media_type="text/plain")
                 await response(scope, receive, send)
                 return

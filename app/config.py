@@ -81,7 +81,9 @@ class Settings:
         (data_dir / "attachments").mkdir(parents=True, exist_ok=True)
 
         accounts: dict[str, AccountConfig] = {}
-        if _b("QQ_ENABLED"):
+        # QQ_ENABLED 不写也能用：只要有账号+授权码就自动启用，免得“只有 QQ_ADDRESS 却看不到账号”。
+        qq_enabled = _b("QQ_ENABLED") or bool(_s("QQ_ADDRESS") and _s("QQ_AUTH_CODE"))
+        if qq_enabled:
             accounts["qq"] = QQAccount(
                 name="qq",
                 display_name=_s("QQ_DISPLAY_NAME", "QQ 邮箱"),
@@ -92,7 +94,8 @@ class Settings:
                 smtp_host=_s("QQ_SMTP_HOST", "smtp.qq.com"),
                 smtp_port=_i("QQ_SMTP_PORT", 465),
             )
-        if _b("OUTLOOK_ENABLED"):
+        outlook_enabled = _b("OUTLOOK_ENABLED") or bool(_s("AZURE_CLIENT_ID"))
+        if outlook_enabled:
             accounts["outlook"] = OutlookAccount(
                 name="outlook",
                 display_name=_s("OUTLOOK_DISPLAY_NAME", "Outlook"),

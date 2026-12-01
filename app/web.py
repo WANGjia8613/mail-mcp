@@ -1,6 +1,7 @@
 """Web API for the lightweight mailbox UI (served on port 8788)."""
 from __future__ import annotations
 
+import hmac
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ async def require_auth(request: Request) -> None:
         return  # 未配置有效令牌时保持内网可达，README 中有明确警告
     header = request.headers.get("authorization", "")
     supplied = header.removeprefix("Bearer ").strip() or request.query_params.get("token", "")
-    if supplied != token:
+    if not hmac.compare_digest(supplied, token):
         raise HTTPException(status_code=401, detail="访问令牌无效")
 
 
@@ -60,7 +61,11 @@ def status() -> dict[str, Any]:
         outlook_auth=service.tokens.status(),
         llm_configured=bool(settings.llm_base_url and settings.llm_api_key and settings.llm_model),
         sync_state={
-            name: service.db.get_sync_state(name) for name in service.providers
+            name: {
+                folder: service.db.get_sync_state(name, folder)
+                for folder in (settings.sync_folders or ["INBOX"])
+            }
+            for name in service.providers
         },
     )
 

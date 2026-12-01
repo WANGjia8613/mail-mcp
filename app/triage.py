@@ -63,8 +63,13 @@ def apply(db: Database, raw: Any, model: str = "openclaw") -> dict[str, Any]:
     except (ValueError, json.JSONDecodeError) as exc:
         return {"ok": False, "error": f"结果不是合法 JSON: {exc}"}
     saved = db.save_triage(results, model=model)
-    db.audit("ai_triage_apply", model, {"count": len(results)}, {"saved": saved})
-    return {"ok": True, "saved": saved, "board": db.triage_board(20)}
+    db.audit("ai_triage_apply", model, {"count": len(results)}, saved)
+    return {
+        "ok": True,
+        "saved": saved.get("saved", 0),
+        "skipped": saved.get("skipped", []),
+        "board": db.triage_board(20),
+    }
 
 
 def board(db: Database, limit: int = 100) -> dict[str, Any]:

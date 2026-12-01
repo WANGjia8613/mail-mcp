@@ -82,8 +82,8 @@ curl -s -X POST "$MCP" "${H[@]}" -d '{
 | 工具 | 关键参数 | 类型 | 说明 |
 |---|---|---|---|
 | `list_accounts` | — | 读 | 账号、类型、Outlook 授权状态 |
-| `test_connection` | `account` | 读 | 实测 QQ IMAP / Graph `/me` |
-| `sync_mail` | `account`(可空)、`limit` | 读 | 增量同步到 SQLite 缓存 |
+| `test_connection` | `account`（可空，留空则逐个账号测） | 读 | 实测 QQ IMAP / Graph `/me` |
+| `sync_mail` | `account`(可空)、`limit` | 读 | 增量同步，并与服务器对账（`pruned` = 服务器已删除的条数） |
 | `list_folders` | `account` | 读 | 文件夹列表 |
 | `search_mail` | `query`、`account`、`folder`、`limit`、`unread_only` | 读 | 跨账号搜索主题/发件人/正文，支持中文子串 |
 | `get_mail` | `mail_id` | 读 | 读全文（HTML 已转纯文本） |

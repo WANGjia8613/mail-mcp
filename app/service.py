@@ -4,10 +4,12 @@ from __future__ import annotations
 import base64
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from .config import Settings, settings as default_settings
 from .db import Database
+from .imap_name import imap_utf7_decode
 from .models import SendPayload, make_mail_id, parse_mail_id
 from .oauth import TokenError, get_token_manager
 from .provider_base import BaseProvider, ProviderError
@@ -35,6 +37,9 @@ class MailService:
                 self.providers[name] = QQProvider(cfg)  # type: ignore[arg-type]
             elif name == "outlook":
                 self.providers[name] = GraphProvider(cfg, self.settings, self.tokens)  # type: ignore[arg-type]
+        if "qq" in self.providers:
+            # 早期版本把中文文件夹按服务器原始名（&UXZO...-）入库，启动时统一改成可读名
+            self.db.normalize_folder_labels(imap_utf7_decode)
         self._status_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     # ---------- accounts ----------
@@ -66,6 +71,16 @@ class MailService:
         self._status_cache[name] = (time.time(), result)
         self.db.audit("test_account", name, {}, result)
         return result
+
+    def test_accounts(self, name: str = "") -> dict[str, Any]:
+        """不传账号就逐个测（合并成一个结果），省得调用方还得先 list_accounts。"""
+        if name:
+            return self.test_account(name)
+        results = {n: self.test_account(n) for n in self.providers}
+        return {
+            "ok": bool(results) and all(r.get("ok") for r in results.values()),
+            "accounts": results,
+        }
 
     def provider(self, name: str) -> BaseProvider:
         if name not in self.providers:
@@ -105,29 +120,43 @@ class MailService:
             try:
                 total = 0
                 fixed = 0
+                pruned = 0
                 last_ref = ""
+                refs: dict[str, str] = {}
+                started = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 for folder in self._folders_for(provider):
                     since = self.db.get_sync_state(name, folder)
                     mails, ref = provider.sync(limit, since, folder=folder)
                     total += self.db.upsert_mails(mails)
                     if ref:
                         self.db.set_sync_state(name, ref, folder)
+                        refs[folder] = ref
                     last_ref = ref or last_ref
                     read_states = getattr(provider, "read_states", None)
                     if callable(read_states):
                         try:
-                            fixed += self.db.set_read_states(name, folder, read_states(folder))
+                            states = read_states(folder)
                         except (TokenError, ProviderError):
-                            pass
+                            states = None
+                        if states is not None:
+                            fixed += self.db.set_read_states(name, folder, states)
+                            # 顺手对账：服务器上不存在的信在本地标记删除
+                            pruned += self.db.prune_missing(
+                                name, folder, set(states), older_than=started
+                            )
                 result[name] = {
                     "ok": True,
                     "synced": total,
                     "read_state_fixed": fixed,
+                    "pruned": pruned,
                     "last_ref": last_ref,
+                    "refs": refs,
                 }
                 continue
             except (TokenError, ProviderError) as exc:
                 result[name] = {"ok": False, "error": str(exc)}
+            except Exception as exc:  # noqa: BLE001 - 一个账号失败不该带崩整轮同步
+                result[name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         self.db.audit("sync", account, {"limit": limit}, result)
         return result
 
@@ -228,7 +257,7 @@ class MailService:
         new_id = ""
 
         if new_ref and new_folder:
-            # 服务器回了 COPYUID：直接把本地记录迁过去，不用再同步
+            # 服务器回了新位置（COPYUID / Graph 新 id）：直接迁本地记录，不用再同步
             new_id = make_mail_id(account, new_folder, new_ref)
             self.db.relocate_mail(mail_id, new_id, new_folder, new_ref)
         elif new_folder:
@@ -245,9 +274,12 @@ class MailService:
                 self.db.mark_deleted(mail_id)
             else:
                 result["note"] = "已移动，但没能在目标文件夹定位到对应记录，本地缓存按删除处理。"
+        else:
+            # 服务器没说移到哪了：宁可保留缓存，也不要凭空删掉一条
+            result.setdefault("note", "服务器未返回目标文件夹信息，本地缓存保持不变，建议再同步一次。")
         if new_id:
             result["new_mail_id"] = new_id
-        else:
+        elif new_folder:
             self.db.mark_deleted(mail_id)
         self.db.audit(
             "move_mail", account, {"mail_id": mail_id, "to": destination}, result

@@ -145,22 +145,27 @@ class GraphProvider(BaseProvider):
             for f in data.get("value", [])
         ]
 
-    def sync(self, limit: int = 200, since_ref: str = "") -> tuple[list[Mail], str]:
+    def sync(
+        self, limit: int = 200, since_ref: str = "", folder: str = "INBOX"
+    ) -> tuple[list[Mail], str]:
         # Graph 在部分租户上不允许 $filter 与 $orderby 同时出现；改为按时间倒序拉最近 N 封，
         # 由 SQLite 的 upsert 幂等去重。since_ref 只作为同步位点记录，不下发到 Graph。
+        # 注意：folder 参数必须收，否则 service 统一用 folder= 调用时会 TypeError。
+        folder_id = self._resolve_folder_id(folder or "inbox")
+        folder_label = "INBOX" if str(folder_id).lower() == "inbox" else str(folder)
         params: dict[str, Any] = {
             "$top": min(max(limit or 50, 1), 100),
             "$select": MAIL_FIELDS,
             "$orderby": "receivedDateTime desc",
         }
         items: list[dict[str, Any]] = []
-        url: str | None = f"{GRAPH_ROOT}/me/mailFolders/inbox/messages"
+        url: str | None = f"{GRAPH_ROOT}/me/mailFolders/{folder_id}/messages"
         while url and len(items) < (limit or 50):
             page = self._request("GET", url, params=params if url.endswith("/messages") else None)
             items.extend(page.get("value", []))
             url = page.get("@odata.nextLink")
         items = items[: limit or 50]
-        mails = [self._to_mail(item, "inbox") for item in items]
+        mails = [self._to_mail(item, folder_label) for item in items]
         last = max((m.date for m in mails if m.date), default=since_ref)
         return mails, last
 
@@ -248,20 +253,41 @@ class GraphProvider(BaseProvider):
                 return str(folder.get("id"))
         return destination
 
+    @staticmethod
+    def _canonical_folder(destination: str) -> str:
+        """把「已删除 / trash」这类别名统一成 Graph 的规范名，避免本地缓存folder五花八门。"""
+        key = destination.lower().strip()
+        if key in FOLDER_ALIASES:
+            return FOLDER_ALIASES[key]
+        return destination
+
     def move(
         self, raw_ref: str, folder: str, destination: str, message_id: str = ""
     ) -> dict[str, Any]:
         folder_id = self._resolve_folder_id(destination)
-        self._request(
+        data = self._request(
             "POST", f"/me/messages/{raw_ref}/move",
             payload={"destinationId": folder_id},
         )
-        return {"ok": True, "moved_to": destination}
+        return {
+            "ok": True,
+            "moved_to": self._canonical_folder(destination),
+            "method": "graph-move",
+            # Graph 移动后消息 id 会变，返回新 id 让上层能直接迁本地缓存
+            "new_ref": str(data.get("id") or ""),
+            "new_folder": self._canonical_folder(destination),
+        }
 
     def delete(self, raw_ref: str, folder: str) -> dict[str, Any]:
         """Soft delete: move to Deleted Items, recoverable from Outlook."""
-        self._request(
+        data = self._request(
             "POST", f"/me/messages/{raw_ref}/move",
             payload={"destinationId": "deleteditems"},
         )
-        return {"ok": True, "moved_to": "deleteditems", "recoverable": True}
+        return {
+            "ok": True,
+            "moved_to": "deleteditems",
+            "recoverable": True,
+            "new_ref": str(data.get("id") or ""),
+            "new_folder": "deleteditems",
+        }

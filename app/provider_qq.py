@@ -21,30 +21,11 @@ from .models import (
     SendPayload,
     make_mail_id,
 )
+from .imap_name import imap_utf7_decode, imap_utf7_encode, quote_mailbox
 from .provider_base import BaseProvider, ProviderError
 
 # QQ's IMAP server rejects some clients unless they identify themselves with ID.
 imaplib.Commands["ID"] = ("NONAUTH", "AUTH", "SELECTED")
-
-
-def imap_utf7_decode(name: str) -> str:
-    """把 IMAP 的 modified UTF-7 文件夹名解码成可读中文（RFC 3501 §5.1.3）。
-
-    QQ 邮箱里中文文件夹会显示成 &UXZO1mWHTvZZOQ- 这种，直接给用户看没法用。
-    """
-
-    def repl(match: re.Match[str]) -> str:
-        chunk = match.group(1)
-        if not chunk:
-            return "&"
-        b64 = chunk.replace(",", "/")
-        b64 += "=" * (-len(b64) % 4)
-        try:
-            return base64.b64decode(b64).decode("utf-16-be")
-        except Exception:  # noqa: BLE001 - 解不开就原样返回，别把整个列表搞崩
-            return f"&{chunk}-"
-
-    return re.sub(r"&([^-]*)-", repl, name)
 
 
 def _dh(value: Any) -> str:
@@ -238,8 +219,9 @@ class QQProvider(BaseProvider):
         try:
             client.select(quote_mailbox(folder), readonly=True)
             typ, data = client.uid("SEARCH", "ALL")
-            if typ != "OK" or not data:
-                return {}
+            if typ != "OK":
+                # 不能把「搜失败」当成「一封都没有」，否则上层对账会把缓存全删光
+                raise ProviderError(f"QQ 已读状态同步失败: SEARCH 返回 {data}")
             uids = (data[0] or b"").split()
             states: dict[str, bool] = {}
             for start in range(0, len(uids), 200):
@@ -264,10 +246,12 @@ class QQProvider(BaseProvider):
         self, limit: int = 200, since_ref: str = "", folder: str = "INBOX"
     ) -> tuple[list[Mail], str]:
         client = self._connect()
-        # 允许传可读名（中文/带空格），统一解析成服务器认的原始名
-        folder = self.resolve_folder(folder or "INBOX")
+        # 允许传可读名（中文/带空格）：缓存里存的是可读名，IMAP 操作才用原始名。
+        # 两边分开是为了让 db 对账 / search_mail(folder=...) 能用同一种写法匹配。
+        label = folder or "INBOX"
+        raw_folder = self.resolve_folder(label)
         try:
-            client.select(quote_mailbox(folder), readonly=True)
+            client.select(quote_mailbox(raw_folder), readonly=True)
             # 用 UID SEARCH/FETCH：序列号会随删信变化，拿它当外键会在删信后指错邮件。
             typ, data = client.uid("SEARCH", "ALL")
             if typ != "OK":
@@ -298,7 +282,7 @@ class QQProvider(BaseProvider):
                             continue
                         uid = lead.group(1).decode()
                     try:
-                        mails.append(self._to_mail(uid, raw, b"\\Seen" in meta, folder))
+                        mails.append(self._to_mail(uid, raw, b"\\Seen" in meta, label))
                     except Exception:  # noqa: BLE001 - skip one malformed message
                         continue
             last = str(uids[-1]) if uids else since_ref
@@ -326,7 +310,9 @@ class QQProvider(BaseProvider):
         try:
             client.select(quote_mailbox(folder or "INBOX"), readonly=True)
             raw = self._raw(client, raw_ref)
-            return _attachments_of(message_from_bytes(raw or b""), mail_id)
+            if raw is None:
+                raise ProviderError("找不到这封邮件（可能已被移动或删除，先同步一次）")
+            return _attachments_of(message_from_bytes(raw), mail_id)
         finally:
             self._shutdown(client)
 
@@ -335,7 +321,9 @@ class QQProvider(BaseProvider):
         try:
             client.select(quote_mailbox(folder or "INBOX"), readonly=True)
             raw = self._raw(client, raw_ref)
-            msg = message_from_bytes(raw or b"")
+            if raw is None:
+                raise ProviderError("找不到这封邮件（可能已被移动或删除，先同步一次）")
+            msg = message_from_bytes(raw)
             for part in msg.walk():
                 if part.is_multipart():
                     continue
@@ -576,50 +564,6 @@ def _expand_uid_set(value: str) -> list[str]:
         else:
             out.append(part)
     return out
-
-
-def imap_utf7_encode(name: str) -> str:
-    """把中文文件夹名编码成 IMAP 的 modified UTF-7。
-
-    imaplib 只接受 ASCII 参数，直接把「其他文件夹/邮件归档」丢进去会抛
-    UnicodeEncodeError: 'ascii' codec can't encode characters。服务器返回的
-    原始名本来就是这种编码，只有用户手写中文名时才需要转。
-    """
-    out: list[str] = []
-    buf: list[str] = []
-
-    def flush() -> None:
-        if not buf:
-            return
-        raw = "".join(buf).encode("utf-16-be")
-        b64 = base64.b64encode(raw).decode().rstrip("=").replace("/", ",")
-        out.append(f"&{b64}-")
-        buf.clear()
-
-    for ch in name:
-        if 0x20 <= ord(ch) <= 0x7E:
-            flush()
-            out.append("&&" if ch == "&" else ch)
-        else:
-            buf.append(ch)
-    flush()
-    return "".join(out)
-
-
-def quote_mailbox(name: str) -> str:
-    """把文件夹名包成 IMAP 能接受的 quoted-string。
-
-    imaplib 的 select/copy/store 都不会替我们加引号，
-    名字里带空格（QQ 的 "Deleted Messages"）或中文斜杠层级时服务器会直接 BAD。
-    """
-    if not name:
-        return "INBOX"
-    if any(ord(ch) > 0x7E for ch in name):
-        # imaplib 只吃 ASCII，中文名必须先转 modified UTF-7
-        name = imap_utf7_encode(name)
-    if re.fullmatch(r"[A-Za-z0-9.&_\-]+", name):   # 纯 atom，无需引号
-        return name
-    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def parse_addresses(*values: Any) -> list[str]:

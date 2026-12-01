@@ -1,5 +1,84 @@
 # 变更记录
 
+## 0.1.4 — 全量体检：缓存对账、文件夹名一致化、Outlook 侧接口对齐、可重跑的单元测试
+
+这一版没有新功能，全部是「自己检查自己」挖出来的真问题。起点是两条现象：
+Web 上显示 87 封而服务器只有 85 封；`test_connection` 不传 `account` 直接报字段缺失。
+
+### 修复
+
+1. **缓存只增不减：服务器上删掉的信永远留在本地（阻塞级）**
+   - 现象：`test_connection` 报 `inbox_count: 85`，Web 缓存统计却是 87。
+   - 根因：增量同步只拉 `UID > 上次位点` 的新邮件，**不会发现别处删掉的信**，
+     `mails` 表里那些行永远停在 `deleted=0`。
+   - 修法：同步时复用已有的 `read_states()`（本来就是一次 `UID SEARCH ALL` + 批量 `FLAGS`），
+     拿到服务器当前全量 UID 集合后调新增的 `db.prune_missing()` 做对账；
+     只处理 `synced_at <= 本轮同步开始时间` 的行，避免误删本轮刚写入的记录。
+   - 安全阀：`read_states()` 以前在 `SEARCH` 失败时返回 `{}`，那会被对账理解成
+     「服务器一封都没有」→ 把缓存全删光。现在改成抛 `ProviderError`，上层跳过对账。
+   - `sync` 返回值新增 `pruned` 字段。
+
+2. **中文文件夹：缓存里存原始名、配置里用可读名，两边对不上**
+   - 现象：`其他文件夹/邮件归档` 在配置里是中文，但库里存的是 `&UXZO1mWHTvZZOQ-/...`；
+     结果按文件夹搜索搜不到，针对该文件夹的 `prune_missing` 永远匹配 0 行（对账形同虚设）。
+   - 修法：`sync` 只在连 IMAP 时用原始名，写缓存统一用可读名（`label`）；
+     新增 `db.normalize_folder_labels()`，启动时把历史数据里的原始名改写成可读名，
+     并同步重建 `mail_id` / FTS 索引 / triage 关联（id 里编码着文件夹，不改会变成两条记录）。
+   - 解码/编码/加引号三个函数抽到 `app/imap_name.py`，缓存层也能用，不用为一个解码
+     去 import 整个 provider（会拖出 imaplib / bs4）。
+
+3. **`imap_utf7_decode()` 处理不了名字里的 `&`**
+   - `A&B` 编码后是 `A&&B`，解码回来还是 `A&&B`；根因是编码用了 RFC 不认的 `&&`，
+     解码用正则 `&([^-]*)-` 又会把 `&-`（RFC 规定的「字面 &」）和后面的编码段搅在一起。
+   - 修法：编码按 RFC 输出 `&-`；解码改成逐字符扫描，遇到 `&-` 整体消费。
+     `广告&促销` 这类名字现在能正确往返。
+
+4. **Outlook 侧接口与 service 不一致（潜在阻塞）**
+   - `GraphProvider.sync()` 没有 `folder` 参数，而 `service.sync()` 统一按 `folder=` 调用 →
+     一旦启用 Outlook，同步直接 `TypeError`；且它硬编码 `inbox` 路径，多文件夹形同无效。
+   - 修法：补 `folder` 参数并真正用于 `/me/mailFolders/{id}/messages`；统一缓存里的文件夹名。
+   - `GraphProvider.move/delete` 原来只回 `moved_to`，service 拿不到 `new_folder` 就把本地记录
+     标成已删除（邮件在本地凭空消失到下次同步）。现在返回 `new_folder` + `new_ref`（Graph 新 id），
+     本地缓存直接搬迁。
+
+5. **`test_connection` 必须传 `account`**
+   - 改成 `account=""` 可省略，留空则逐个账号测、合并返回；指定账号时行为不变（兼容 Web 页）。
+
+6. **AI 整理结果不校验 `mail_id`**
+   - 模型编造的 id 会被直接写进 `triage` 表，看板出现无标题幽灵条目。
+   - 修法：`db.save_triage()` 先查 `mails` 表，只写真实存在的 id；返回值改为
+     `{"saved": n, "skipped": [...]}`，`ai_triage_apply` 一并透出 `skipped`。
+
+7. **看板会显示已删除邮件的整理结果**
+   - `triage_board()` 的 `LEFT JOIN ... WHERE m.deleted = 0 OR m.deleted IS NULL`
+     把「找不到邮件」的孤儿行也放进来了。改成 `JOIN` + `deleted = 0`。
+
+8. **杂项**
+   - Web/MCP 的令牌比较改用 `hmac.compare_digest`（原来是 `!=`，存在时序侧信道）。
+   - QQ 附件接口在取不到原文时，从「附件不存在」改为明确的「找不到这封邮件（可能已被移动或删除）」。
+   - `QQ_ENABLED` / `OUTLOOK_ENABLED` 不写也能用：填了账号+授权码（或 `AZURE_CLIENT_ID`）就自动启用，
+     避免「配置都填了但账号列表是空的」这种低级坑。
+   - `sync` 单个账号抛非 `ProviderError` 时不再带崩整轮（结果里带 `类型: 消息`）。
+
+### 新增
+
+- `tests/test_core.py`：42 个离线单元测试，不联网、不碰真实邮箱。
+  覆盖 mail_id 往返（中文/空格）、modified UTF-7 往返（含 `&`）、`quote_mailbox`、
+  地址解析（Python 3.12 空串坑）、COPYUID 解析、缓存对账、文件夹名归一化、
+  triage 校验/看板、只读与 confirm 闸门、Outlook 接口契约、配置自动启用。
+  跑法：`python -m unittest discover -s tests`
+
+### 已验证（真实 QQ 邮箱，测试机 `wjyy-proxy`）
+
+- 42/42 单测通过；离线镜像重建、容器重建后稳态运行
+- `test_connection` 不传参数 → `{"ok":true,"accounts":{"qq":{..."inbox_count":85}}}`
+- `sync_mail` → `synced:0, pruned:3`，缓存与服务器对齐为 **85 封收件箱 + 1 封归档 = 86**
+- 归档文件夹现在能按中文名搜到（修复前 0 条）
+- 20 个工具逐个实调：读类全通；写类只验闸门（`delete_mail` 无 `confirm` 被拒、`mark_read` 幂等）
+- `ai_triage_apply` 回写 + 看板刷新正常；非法 JSON / 编造 id 都被拦下
+
+---
+
 ## 0.1.3 — 写路径全面跑通：发信/标记/移动/删除，外加文件夹级同步
 
 上一版只验证了「读」。这一版把写路径（发信、回复、标记已读、移动、删除）逐个在真实 QQ 邮箱上跑通，

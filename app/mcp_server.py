@@ -51,9 +51,9 @@ def list_accounts() -> dict[str, Any]:
 
 @mcp.tool()
 @safe
-def test_connection(account: str) -> dict[str, Any]:
-    """实测某个账号能否连通（QQ 测 IMAP，Outlook 测 Graph /me）。"""
-    return service.test_account(account)
+def test_connection(account: str = "") -> dict[str, Any]:
+    """实测账号能否连通（QQ 测 IMAP，Outlook 测 Graph /me）。account 留空则测全部账号。"""
+    return service.test_accounts(account)
 
 
 @mcp.tool()
