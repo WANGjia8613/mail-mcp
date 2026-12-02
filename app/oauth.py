@@ -121,10 +121,13 @@ class GraphTokenManager:
             return dict(self.login_state)
 
     def _device_worker(self, flow: dict[str, Any]) -> None:
+        # 注意：设备码轮询最长 15 分钟，**不能**在 self._lock 里跑——那会把
+        # get_token()/has_token()/status() 全部卡死（Web 查一次授权状态就挂住整个 Outlook）。
+        # acquire_token_by_device_flow 内部网络轮询不需要这把锁；完成后写缓存时再取锁。
         try:
+            result = self._app.acquire_token_by_device_flow(flow)
             with self._lock:
-                result = self._app.acquire_token_by_device_flow(flow)
-            self._finish(result, flow.get("message", ""))
+                self._finish(result, flow.get("message", ""))
         except Exception as exc:  # noqa: BLE001 - surfaced in the UI
             self.login_state = {"status": "error", "message": f"授权失败: {exc}"}
 

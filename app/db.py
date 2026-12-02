@@ -40,6 +40,15 @@ class Database:
             finally:
                 conn.close()
 
+    @contextmanager
+    def read_session(self):
+        """只读路径：WAL 下读与写可以并行，不必抢写锁，读大正文不再卡住其他请求。"""
+        conn = self._conn()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
     def _init(self) -> None:
         with self.session() as conn:
             conn.executescript(
@@ -144,7 +153,7 @@ class Database:
             return len(mails)
 
     def get_mail(self, mail_id: str, full: bool = True) -> dict[str, Any] | None:
-        with self.session() as conn:
+        with self.read_session() as conn:
             row = conn.execute("SELECT * FROM mails WHERE id = ?", (mail_id,)).fetchone()
             return self._row_to_dict(row, full) if row else None
 
@@ -187,7 +196,7 @@ class Database:
                 like = f"%{term}%"
                 args.extend([like, like, like])
         args.append(limit)
-        with self.session() as conn:
+        with self.read_session() as conn:
             rows = conn.execute(
                 f"SELECT * FROM mails WHERE {where} ORDER BY date DESC LIMIT ?", args
             ).fetchall()
@@ -254,7 +263,7 @@ class Database:
         return account if (folder or "INBOX") == "INBOX" else f"{account}:{folder}"
 
     def get_sync_state(self, account: str, folder: str = "INBOX") -> str:
-        with self.session() as conn:
+        with self.read_session() as conn:
             row = conn.execute(
                 "SELECT last_ref FROM sync_state WHERE account = ?",
                 (self._state_key(account, folder),),
@@ -274,7 +283,7 @@ class Database:
         """按 Message-ID + 文件夹找缓存里的记录（移动后用来定位新 id）。"""
         if not thread_id:
             return ""
-        with self.session() as conn:
+        with self.read_session() as conn:
             row = conn.execute(
                 """SELECT id FROM mails
                    WHERE account = ? AND folder = ? AND thread_id = ? AND deleted = 0
@@ -331,7 +340,7 @@ class Database:
     def counts(self, accounts: list[str] | None = None) -> dict[str, Any]:
         """缓存统计。传 accounts 时，没有邮件的账号也会带上 0，
         否则 Web 上“缓存统计”会直接缺一块，看起来像坏了。"""
-        with self.session() as conn:
+        with self.read_session() as conn:
             rows = conn.execute(
                 "SELECT account, COUNT(*) AS n, SUM(CASE WHEN is_read=0 THEN 1 ELSE 0 END) AS unread "
                 "FROM mails WHERE deleted=0 GROUP BY account"
@@ -397,7 +406,7 @@ class Database:
         return {"saved": saved, "skipped": unknown}
 
     def triage_board(self, limit: int = 100) -> dict[str, Any]:
-        with self.session() as conn:
+        with self.read_session() as conn:
             rows = conn.execute(
                 """SELECT t.*, m.subject, m.sender, m.date, m.account
                    FROM triage t JOIN mails m ON m.id = t.mail_id
@@ -429,9 +438,10 @@ class Database:
             }
 
     def untriaged(self, limit: int = 30, account: str = "") -> list[dict[str, Any]]:
-        with self.session() as conn:
+        with self.read_session() as conn:
             sql = (
-                "SELECT m.id, m.account, m.subject, m.sender, m.date, m.snippet, m.body_text "
+                "SELECT m.id, m.account, m.subject, m.sender, m.date, m.snippet, "
+                "SUBSTR(m.body_text, 1, 1500) AS body_text "
                 "FROM mails m LEFT JOIN triage t ON t.mail_id = m.id "
                 "WHERE m.deleted = 0 AND t.mail_id IS NULL"
             )
@@ -460,7 +470,7 @@ class Database:
                 )
 
     def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self.session() as conn:
+        with self.read_session() as conn:
             rows = conn.execute(
                 "SELECT * FROM audit ORDER BY id DESC LIMIT ?",
                 (max(1, min(int(limit or 50), 300)),),

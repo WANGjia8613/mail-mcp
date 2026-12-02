@@ -182,9 +182,35 @@
       </section>
 
       <section class="view" id="view-accounts">
-        <div class="notice">账号通过服务端 .env 配置（QQ_ADDRESS / QQ_AUTH_CODE、AZURE_CLIENT_ID 等），修改后重启生效。出于安全考虑，Web 端不接收授权码等凭据；Outlook 授权请走「连接审计」页的设备码流程。</div>
+        <div class="notice">QQ / Outlook 走服务端 .env 配置。其他 IMAP/SMTP 邮箱（阿里企业邮、163、Gmail…）可点下方「添加邮箱账号」，授权码只写入服务端 accounts.env，不进数据库、不回传。Outlook 授权请走「连接审计」页的设备码流程。</div>
+        <div class="row" style="margin-bottom:14px"><button id="btnAddAcct" class="primary">＋ 添加邮箱账号</button></div>
         <div class="acct-grid" id="acctGrid"></div>
       </section>
+
+      <div id="addAcctModal" class="modal-mask" style="display:none">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="addAcctTitle">
+          <h3 id="addAcctTitle">添加邮箱账号（IMAP/SMTP）</h3>
+          <div class="stack">
+            <label class="muted">邮箱类型（选择预设自动填服务器）</label>
+            <select id="aaPreset"></select>
+            <div class="muted" id="aaHint" style="font-size:12px"></div>
+            <input id="aaName" placeholder="标识（小写字母/数字/下划线，如 aliyun）" autocomplete="off">
+            <input id="aaDisplay" placeholder="显示名称（如 阿里企业邮箱）" autocomplete="off">
+            <input id="aaAddress" placeholder="完整邮箱地址" autocomplete="off">
+            <input id="aaAuth" type="password" placeholder="授权码 / 应用专用密码" autocomplete="new-password">
+            <div class="row">
+              <input id="aaImapHost" placeholder="IMAP 服务器" style="flex:2">
+              <input id="aaImapPort" type="number" placeholder="993" style="flex:1;min-width:70px">
+            </div>
+            <div class="row">
+              <input id="aaSmtpHost" placeholder="SMTP 服务器" style="flex:2">
+              <input id="aaSmtpPort" type="number" placeholder="465" style="flex:1;min-width:70px">
+            </div>
+            <div class="muted" style="font-size:12px">授权码仅写入服务端 accounts.env（0600），不会存入数据库或回显。添加后立即生效。</div>
+            <div class="row"><button id="aaSubmit" class="primary">添加</button><button id="aaCancel">取消</button></div>
+          </div>
+        </div>
+      </div>
     </main>
   </section>
 </div>

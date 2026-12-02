@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import time
 from typing import Any
 
 import httpx
@@ -85,6 +86,7 @@ class GraphProvider(BaseProvider):
         params: dict[str, Any] | None = None,
         payload: dict[str, Any] | None = None,
         retry: bool = True,
+        _rate_retries: int = 0,
     ) -> dict[str, Any]:
         url = path if path.startswith("http") else f"{GRAPH_ROOT}/{path.lstrip('/')}"
         headers = {"Authorization": f"Bearer {self.tokens.get_token()}"}
@@ -96,9 +98,16 @@ class GraphProvider(BaseProvider):
             raise ProviderError(f"Microsoft Graph 网络请求失败: {exc}") from exc
 
         if resp.status_code == 401 and retry:
+            # 401 时 get_token() 会重新走 acquire_token_silent（刷新）；再试一次
             return self._request(method, path, params=params, payload=payload, retry=False)
+        if resp.status_code == 429 and _rate_retries < 3:
+            # Graph 限流是常态：读 Retry-After 并退避，不要直接把整轮同步打死
+            wait = min(float(resp.headers.get("Retry-After") or (2 ** _rate_retries * 2)), 30.0)
+            time.sleep(wait)
+            return self._request(method, path, params=params, payload=payload, retry=retry,
+                                 _rate_retries=_rate_retries + 1)
         if resp.status_code == 429:
-            raise ProviderError("Graph 触发限流 (429)，稍后重试。")
+            raise ProviderError("Graph 触发限流 (429)，已重试 3 次仍被限，稍后重试。")
         if resp.status_code >= 400:
             try:
                 detail = resp.json().get("error", {}).get("message", resp.text[:300])

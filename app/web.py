@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from . import triage
+from .accounts_file import PROVIDER_PRESETS, AccountError, add_account
 from .config import settings
 from .mcp_server import service
 from .models import SendPayload
@@ -22,7 +23,7 @@ from .provider_base import ProviderError
 from .service import WriteBlocked
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="mail-mcp web", docs_url="/api/docs", openapi_url="/api/openapi.json")
+app = FastAPI(title="mail-mcp web", docs_url=None, redoc_url=None, openapi_url=None)
 INDEX = Path(__file__).parent / "static" / "index.html"
 PLACEHOLDER_TOKEN = "change-me-to-a-long-random-string"
 
@@ -86,7 +87,8 @@ async def require_auth(request: Request) -> None:
     if not _token_enabled():
         return  # 未配置有效令牌时保持内网可达，README 中有明确警告
     header = request.headers.get("authorization", "")
-    supplied = header.removeprefix("Bearer ").strip() or request.query_params.get("token", "")
+    # 只接受 Authorization: Bearer。?token= 会把凭据写进访问日志/浏览器历史，已移除。
+    supplied = header.removeprefix("Bearer ").strip()
     if not hmac.compare_digest(supplied, token):
         raise HTTPException(status_code=401, detail="访问令牌无效")
 
@@ -160,6 +162,56 @@ def accounts() -> dict[str, Any]:
     return ok(accounts=service.accounts())
 
 
+@app.get("/api/accounts/presets", dependencies=[auth])
+def account_presets() -> dict[str, Any]:
+    """常见邮箱的 IMAP/SMTP 预设，供「添加账号」表单下拉选择。"""
+    return ok(presets=PROVIDER_PRESETS)
+
+
+class AddAccountBody(BaseModel):
+    name: str = ""
+    address: str = ""
+    auth_code: str = ""
+    display_name: str = ""
+    imap_host: str = ""
+    imap_port: int = 993
+    smtp_host: str = ""
+    smtp_port: int = 465
+
+
+@app.post("/api/accounts/add", dependencies=[auth])
+def account_add(payload: AddAccountBody) -> Any:
+    """添加通用 IMAP/SMTP 邮箱（阿里企业邮/163/Gmail…）。
+
+    授权码只写入数据卷 accounts.env（0600），不进数据库、不进审计日志、不回传。
+    添加后账号立即在本进程注册，无需重启。
+    """
+    if settings.read_only:
+        return failed(WriteBlocked("READ_ONLY=true，只读模式下不能添加账号。"))
+    try:
+        summary = add_account(
+            settings.data_dir,
+            name=payload.name, address=payload.address, auth_code=payload.auth_code,
+            display_name=payload.display_name,
+            imap_host=payload.imap_host, imap_port=payload.imap_port,
+            smtp_host=payload.smtp_host, smtp_port=payload.smtp_port,
+            existing=service.providers,
+        )
+        # 立即注册 provider（懒加载失败不影响返回成功）
+        from .accounts_file import build_account, load_accounts
+        data = load_accounts(settings.data_dir).get(summary["name"])
+        if data:
+            cfg = build_account(summary["name"], data)
+            service.settings.accounts[summary["name"]] = cfg
+            from .provider_qq import QQProvider
+            service.providers[summary["name"]] = QQProvider(cfg)
+        return ok(account=summary, note="已写入 accounts.env 并注册，可直接测试连接/同步。")
+    except AccountError as exc:
+        return failed(exc)
+    except Exception as exc:
+        return failed(exc)
+
+
 @app.post("/api/test/{account}", dependencies=[auth])
 def test_account(account: str) -> Any:
     try:
@@ -227,8 +279,7 @@ async def attachment_download(
 ) -> Any:
     """直接把附件字节交给浏览器（带 Content-Disposition，点击即可下载）。
 
-    下载可能被直接当链接打开（带不了 Authorization 头），所以同时接受
-    Authorization 头与 ?token=；前端用 fetch 带 Bearer 取 blob。
+    下载统一走 fetch + Bearer + blob（前端已实现），不再接受 ?token= 查询参数。
     """
     try:
         att = service.get_attachment(mid, name, save_to_disk=False, return_base64=True)
@@ -323,7 +374,8 @@ def triage_board(limit: int = 100) -> Any:
 @app.post("/api/triage/run", dependencies=[auth])
 def triage_run(payload: SyncBody = Body(default_factory=SyncBody)) -> Any:
     try:
-        return triage.run_llm(settings, service.db, int(payload.limit or 20))
+        limit = max(1, min(int(payload.limit or 20), 50))  # clamp：一次 LLM 调用不能塞几百封
+        return triage.run_llm(settings, service.db, limit)
     except Exception as exc:
         return failed(exc)
 

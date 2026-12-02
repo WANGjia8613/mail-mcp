@@ -5,6 +5,8 @@ import base64
 import imaplib
 import re
 import smtplib
+import threading
+from datetime import timezone
 from email import message_from_bytes
 from email.header import decode_header, make_header
 from email.message import EmailMessage
@@ -71,6 +73,8 @@ def _body_parts(msg) -> tuple[str, str]:
         text = _clean(BeautifulSoup(rich, "html.parser").get_text("\n"))
     else:
         text = ""
+    # 剥掉 cid: 内嵌图引用：内嵌 part 没有入库，沙箱里只会显示裂图。
+    rich = re.sub(r'<img\b[^>]*\bsrc\s*=\s*["\']cid:[^"\']*["\'][^>]*>', "", rich, flags=re.I)
     return text, rich.strip()
 
 
@@ -96,18 +100,28 @@ def _attachments_of(msg, mail_id: str) -> list[AttachmentMeta]:
 
 
 def _iso(date_header: Any) -> str:
+    # 统一转 UTC：Graph 的 receivedDateTime 本来就是 UTC，QQ 若保留原时区偏移，
+    # db 按 date 字符串排序时两个账号的邮件会排错（同一时刻 '+08:00' 字典序大于 '+00:00'）。
     try:
-        return parsedate_to_datetime(str(date_header)).isoformat()
+        dt = parsedate_to_datetime(str(date_header))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
     except Exception:  # noqa: BLE001
         return ""
 
 
 class QQProvider(BaseProvider):
+    """IMAP/SMTP 通用实现：QQ 是默认参数，阿里企业邮/163/Gmail 等通过 cfg.name/主机复用。"""
+
     def __init__(self, cfg: QQAccount):
         self.cfg = cfg
-        self.name = "qq"
+        self.name = getattr(cfg, "name", "") or "qq"   # 通用账号用 cfg.name，不再写死 'qq'
         self.display_name = cfg.display_name
         self.address = cfg.address
+        # QQ 对同一账号的并发 IMAP 登录有限制；每个 provider 一把锁，串行化本账号的 IMAP 操作
+        # RLock：sync 持锁后会经 resolve_folder 调用 list_folders 再次取锁，普通 Lock 会自死锁。
+        self._imap_lock = threading.RLock()
 
     def _connect(self) -> imaplib.IMAP4_SSL:
         try:
@@ -122,7 +136,7 @@ class QQProvider(BaseProvider):
                 pass
             return client
         except Exception as exc:  # noqa: BLE001
-            raise ProviderError(f"QQ IMAP 连接失败（检查授权码和 IMAP 开关）: {exc}") from exc
+            raise ProviderError(f"{self.display_name} IMAP 连接失败（检查授权码和 IMAP 开关）: {exc}") from exc
 
     @staticmethod
     def _shutdown(client: imaplib.IMAP4_SSL) -> None:
@@ -173,13 +187,14 @@ class QQProvider(BaseProvider):
         )
 
     def test_connection(self) -> dict[str, Any]:
-        client = self._connect()
-        try:
-            typ, data = client.select("INBOX", readonly=True)
-            count = int(data[0]) if typ == "OK" and data and data[0] else 0
-            return {"ok": True, "account": self.name, "inbox_count": count}
-        finally:
-            self._shutdown(client)
+        with self._imap_lock:
+            client = self._connect()
+            try:
+                typ, data = client.select("INBOX", readonly=True)
+                count = int(data[0]) if typ == "OK" and data and data[0] else 0
+                return {"ok": True, "account": self.name, "inbox_count": count}
+            finally:
+                self._shutdown(client)
 
     def resolve_folder(self, wanted: str) -> str:
         """把「可读名 / 原始名」统一解析成 IMAP 认的原始文件夹名。"""
@@ -194,26 +209,31 @@ class QQProvider(BaseProvider):
         return wanted
 
     def list_folders(self) -> list[dict[str, Any]]:
-        client = self._connect()
-        try:
-            typ, boxes = client.list()
-            out = []
-            for line in boxes or []:
-                text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
-                match = re.search(r'"([^"]+)"\s*$', text)
-                raw = match.group(1) if match else text.split()[-1]
-                out.append(
-                    {
-                        "name": imap_utf7_decode(raw),   # 给人看的（中文已还原）
-                        "id": raw,                        # 给 IMAP 用的原始名
-                        "selectable": "\\NoSelect" not in text,
-                    }
-                )
-            return out
-        finally:
-            self._shutdown(client)
+        with self._imap_lock:
+            client = self._connect()
+            try:
+                typ, boxes = client.list()
+                out = []
+                for line in boxes or []:
+                    text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+                    match = re.search(r'"([^"]+)"\s*$', text)
+                    raw = match.group(1) if match else text.split()[-1]
+                    out.append(
+                        {
+                            "name": imap_utf7_decode(raw),   # 给人看的（中文已还原）
+                            "id": raw,                        # 给 IMAP 用的原始名
+                            "selectable": "\\NoSelect" not in text,
+                        }
+                    )
+                return out
+            finally:
+                self._shutdown(client)
 
     def read_states(self, folder: str = "INBOX") -> dict[str, bool]:
+        with self._imap_lock:
+            return self._read_states_unlocked(folder)
+
+    def _read_states_unlocked(self, folder: str = "INBOX") -> dict[str, bool]:
         """只拉 FLAGS（不带正文），返回 uid -> 是否已读。
 
         用途：修正本地缓存的已读状态。只在手机上读过的邮件不会进增量同步，
@@ -225,14 +245,16 @@ class QQProvider(BaseProvider):
             typ, data = client.uid("SEARCH", "ALL")
             if typ != "OK":
                 # 不能把「搜失败」当成「一封都没有」，否则上层对账会把缓存全删光
-                raise ProviderError(f"QQ 已读状态同步失败: SEARCH 返回 {data}")
+                raise ProviderError(f"{self.name} 已读状态同步失败: SEARCH 返回 {data}")
             uids = (data[0] or b"").split()
             states: dict[str, bool] = {}
             for start in range(0, len(uids), 200):
                 chunk = uids[start : start + 200]
                 typ, fetched = client.uid("FETCH", b",".join(chunk), "(FLAGS)")
                 if typ != "OK":
-                    continue
+                    raise ProviderError(
+                        f"{self.name} FLAGS 拉取失败（{start}-{start+len(chunk)}），中止对账以避免误删"
+                    )
                 for line in fetched or []:
                     if not isinstance(line, bytes):
                         continue
@@ -241,108 +263,114 @@ class QQProvider(BaseProvider):
                         continue
                     states[uid.group(1).decode()] = b"\\Seen" in line
             return states
+        except ProviderError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            raise ProviderError(f"QQ 已读状态同步失败: {exc}") from exc
+            raise ProviderError(f"{self.name} 已读状态同步失败: {exc}") from exc
         finally:
             self._shutdown(client)
 
     def sync(
         self, limit: int = 200, since_ref: str = "", folder: str = "INBOX"
     ) -> tuple[list[Mail], str]:
-        client = self._connect()
-        # 允许传可读名（中文/带空格）：缓存里存的是可读名，IMAP 操作才用原始名。
-        # 两边分开是为了让 db 对账 / search_mail(folder=...) 能用同一种写法匹配。
-        label = folder or "INBOX"
-        raw_folder = self.resolve_folder(label)
-        try:
-            client.select(quote_mailbox(raw_folder), readonly=True)
-            # 用 UID SEARCH/FETCH：序列号会随删信变化，拿它当外键会在删信后指错邮件。
-            typ, data = client.uid("SEARCH", "ALL")
-            if typ != "OK":
-                raise ProviderError(f"IMAP SEARCH 失败: {data}")
-            uids = [int(u) for u in (data[0] or b"").split()]
-            if since_ref.isdigit():
-                uids = [u for u in uids if u > int(since_ref)]
-            if limit > 0:
-                uids = uids[-limit:]
-            mails: list[Mail] = []
-            for start in range(0, len(uids), 40):
-                chunk = [str(u) for u in uids[start : start + 40]]
-                typ, fetched = client.uid("FETCH", ",".join(chunk), "(FLAGS BODY.PEEK[])")
+        with self._imap_lock:
+            client = self._connect()
+            # 允许传可读名（中文/带空格）：缓存里存的是可读名，IMAP 操作才用原始名。
+            # 两边分开是为了让 db 对账 / search_mail(folder=...) 能用同一种写法匹配。
+            label = folder or "INBOX"
+            raw_folder = self.resolve_folder(label)
+            try:
+                client.select(quote_mailbox(raw_folder), readonly=True)
+                # 用 UID SEARCH/FETCH：序列号会随删信变化，拿它当外键会在删信后指错邮件。
+                typ, data = client.uid("SEARCH", "ALL")
                 if typ != "OK":
-                    continue
-                for item in fetched or []:
-                    if not (isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes)):
+                    raise ProviderError(f"IMAP SEARCH 失败: {data}")
+                uids = [int(u) for u in (data[0] or b"").split()]
+                if since_ref.isdigit():
+                    uids = [u for u in uids if u > int(since_ref)]
+                if limit > 0:
+                    uids = uids[-limit:]
+                mails: list[Mail] = []
+                for start in range(0, len(uids), 40):
+                    chunk = [str(u) for u in uids[start : start + 40]]
+                    typ, fetched = client.uid("FETCH", ",".join(chunk), "(FLAGS BODY.PEEK[])")
+                    if typ != "OK":
                         continue
-                    meta, raw = item[0], item[1]
-                    # UID FETCH 的响应形如 "12 (UID 2781 FLAGS (\\Seen) BODY[] {123}"：
-                    # 开头那个数字是**序列号**，UID 在括号里。取错就会把易变的序列号当外键。
-                    found = re.search(rb"UID (\d+)", meta)
-                    if found:
-                        uid = found.group(1).decode()
-                    else:  # 个别实现不返回 UID 时退回序列号（保证不丢信，但要接受它会漂）
-                        lead = re.match(rb"(\d+)", meta)
-                        if not lead:
+                    for item in fetched or []:
+                        if not (isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes)):
                             continue
-                        uid = lead.group(1).decode()
-                    try:
-                        mails.append(self._to_mail(uid, raw, b"\\Seen" in meta, label))
-                    except Exception:  # noqa: BLE001 - skip one malformed message
-                        continue
-            last = str(uids[-1]) if uids else since_ref
-            return mails, last
-        except ProviderError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderError(f"QQ 邮件同步失败: {exc}") from exc
-        finally:
-            self._shutdown(client)
+                        meta, raw = item[0], item[1]
+                        # UID FETCH 的响应形如 "12 (UID 2781 FLAGS (\\Seen) BODY[] {123}"：
+                        # 开头那个数字是**序列号**，UID 在括号里。取错就会把易变的序列号当外键。
+                        found = re.search(rb"UID (\d+)", meta)
+                        if found:
+                            uid = found.group(1).decode()
+                        else:  # 个别实现不返回 UID 时退回序列号（保证不丢信，但要接受它会漂）
+                            lead = re.match(rb"(\d+)", meta)
+                            if not lead:
+                                continue
+                            uid = lead.group(1).decode()
+                        try:
+                            mails.append(self._to_mail(uid, raw, b"\\Seen" in meta, label))
+                        except Exception:  # noqa: BLE001 - skip one malformed message
+                            continue
+                last = str(uids[-1]) if uids else since_ref
+                return mails, last
+            except ProviderError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise ProviderError(f"{self.name} 邮件同步失败: {exc}") from exc
+            finally:
+                self._shutdown(client)
 
     def get_mail(self, raw_ref: str, folder: str = "INBOX", mail_id: str = "") -> Mail:
-        client = self._connect()
-        try:
-            client.select(quote_mailbox(folder or "INBOX"), readonly=True)
-            raw, seen = self._fetch(client, raw_ref)
-            if raw is None:
-                raise ProviderError("找不到这封邮件")
-            return self._to_mail(raw_ref, raw, seen, folder or "INBOX")
-        finally:
-            self._shutdown(client)
+        with self._imap_lock:
+            client = self._connect()
+            try:
+                client.select(quote_mailbox(folder or "INBOX"), readonly=True)
+                raw, seen = self._fetch(client, raw_ref)
+                if raw is None:
+                    raise ProviderError("找不到这封邮件")
+                return self._to_mail(raw_ref, raw, seen, folder or "INBOX")
+            finally:
+                self._shutdown(client)
 
     def list_attachments(self, raw_ref: str, folder: str, mail_id: str) -> list[AttachmentMeta]:
-        client = self._connect()
-        try:
-            client.select(quote_mailbox(folder or "INBOX"), readonly=True)
-            raw = self._raw(client, raw_ref)
-            if raw is None:
-                raise ProviderError("找不到这封邮件（可能已被移动或删除，先同步一次）")
-            return _attachments_of(message_from_bytes(raw), mail_id)
-        finally:
-            self._shutdown(client)
+        with self._imap_lock:
+            client = self._connect()
+            try:
+                client.select(quote_mailbox(folder or "INBOX"), readonly=True)
+                raw = self._raw(client, raw_ref)
+                if raw is None:
+                    raise ProviderError("找不到这封邮件（可能已被移动或删除，先同步一次）")
+                return _attachments_of(message_from_bytes(raw), mail_id)
+            finally:
+                self._shutdown(client)
 
     def get_attachment(self, raw_ref: str, folder: str, mail_id: str, name: str) -> Attachment:
-        client = self._connect()
-        try:
-            client.select(quote_mailbox(folder or "INBOX"), readonly=True)
-            raw = self._raw(client, raw_ref)
-            if raw is None:
-                raise ProviderError("找不到这封邮件（可能已被移动或删除，先同步一次）")
-            msg = message_from_bytes(raw)
-            for part in msg.walk():
-                if part.is_multipart():
-                    continue
-                if _dh(part.get_filename()) == name:
-                    content = part.get_payload(decode=True) or b""
-                    return Attachment(
-                        mail_id=mail_id,
-                        name=name,
-                        content_type=part.get_content_type(),
-                        size=len(content),
-                        content_base64=base64.b64encode(content).decode("ascii"),
-                    )
-            raise ProviderError(f"附件不存在: {name}")
-        finally:
-            self._shutdown(client)
+        with self._imap_lock:
+            client = self._connect()
+            try:
+                client.select(quote_mailbox(folder or "INBOX"), readonly=True)
+                raw = self._raw(client, raw_ref)
+                if raw is None:
+                    raise ProviderError("找不到这封邮件（可能已被移动或删除，先同步一次）")
+                msg = message_from_bytes(raw)
+                for part in msg.walk():
+                    if part.is_multipart():
+                        continue
+                    if _dh(part.get_filename()) == name:
+                        content = part.get_payload(decode=True) or b""
+                        return Attachment(
+                            mail_id=mail_id,
+                            name=name,
+                            content_type=part.get_content_type(),
+                            size=len(content),
+                            content_base64=base64.b64encode(content).decode("ascii"),
+                        )
+                raise ProviderError(f"附件不存在: {name}")
+            finally:
+                self._shutdown(client)
 
     def _send_raw(self, msg: EmailMessage, bcc: list[str] | None = None) -> None:
         rcpts = list(dict.fromkeys(_all_rcpts(msg) + (bcc or [])))
@@ -353,17 +381,23 @@ class QQProvider(BaseProvider):
                 "发信失败：解析不到任何收件人地址（to/cc/bcc 为空或格式无法识别）。"
             )
         try:
-            with smtplib.SMTP_SSL(self.cfg.smtp_host, self.cfg.smtp_port, timeout=30) as smtp:
+            # 465 等端口使用隐式 TLS；587 按通用约定使用 STARTTLS（iCloud、Outlook 等）。
+            smtp_cls = smtplib.SMTP if self.cfg.smtp_port == 587 else smtplib.SMTP_SSL
+            with smtp_cls(self.cfg.smtp_host, self.cfg.smtp_port, timeout=30) as smtp:
+                if self.cfg.smtp_port == 587:
+                    smtp.ehlo()
+                    smtp.starttls()
+                    smtp.ehlo()
                 smtp.login(self.cfg.address, self.cfg.auth_code)
                 smtp.send_message(msg, from_addr=self.cfg.address, to_addrs=rcpts)
         except smtplib.SMTPAuthenticationError as exc:
             raise ProviderError(
-                "QQ SMTP 认证失败：授权码可能已失效或不支持 SMTP，请重新生成授权码。"
+                f"{self.display_name} SMTP 认证失败：授权码/应用专用密码可能已失效，请重新生成。"
             ) from exc
         except smtplib.SMTPRecipientsRefused as exc:
-            raise ProviderError(f"QQ SMTP 拒绝了收件人 {rcpts}: {exc.recipients}") from exc
+            raise ProviderError(f"{self.display_name} SMTP 拒绝了收件人 {rcpts}: {exc.recipients}") from exc
         except (smtplib.SMTPException, OSError) as exc:
-            raise ProviderError(f"QQ SMTP 发信失败: {type(exc).__name__}: {exc}") from exc
+            raise ProviderError(f"{self.display_name} SMTP 发信失败: {type(exc).__name__}: {exc}") from exc
 
     def send(self, payload: SendPayload) -> dict[str, Any]:
         msg = EmailMessage()
@@ -372,7 +406,7 @@ class QQProvider(BaseProvider):
         if payload.cc:
             msg["Cc"] = ", ".join(payload.cc)
         msg["Subject"] = payload.subject
-        msg["Message-ID"] = make_msgid(domain="qq.com")
+        msg["Message-ID"] = make_msgid(domain=self.address.split("@")[-1] if "@" in self.address else "localhost")
         msg.set_content(payload.body)
         if payload.html:
             msg.add_alternative(payload.body, subtype="html")
@@ -409,7 +443,7 @@ class QQProvider(BaseProvider):
         msg["From"] = formataddr((self.cfg.display_name, self.cfg.address))
         msg["To"] = sender_addr
         msg["Subject"] = subject
-        msg["Message-ID"] = make_msgid(domain="qq.com")
+        msg["Message-ID"] = make_msgid(domain=self.address.split("@")[-1] if "@" in self.address else "localhost")
         if original.get("Message-ID"):
             msg["In-Reply-To"] = str(original.get("Message-ID"))
             msg["References"] = (
@@ -420,16 +454,17 @@ class QQProvider(BaseProvider):
         return {"ok": True, "account": self.name, "replied_to": sender_addr, "subject": subject}
 
     def mark_read(self, raw_ref: str, folder: str, read: bool) -> dict[str, Any]:
-        client = self._connect()
-        try:
-            client.select(quote_mailbox(folder or "INBOX"))
-            op = "+FLAGS" if read else "-FLAGS"
-            typ, data = client.uid("STORE", raw_ref, op, "\\Seen")
-            if typ != "OK":
-                raise ProviderError(f"标记已读失败: {data}")
-            return {"ok": True, "read": read}
-        finally:
-            self._shutdown(client)
+        with self._imap_lock:
+            client = self._connect()
+            try:
+                client.select(quote_mailbox(folder or "INBOX"))
+                op = "+FLAGS" if read else "-FLAGS"
+                typ, data = client.uid("STORE", raw_ref, op, "\\Seen")
+                if typ != "OK":
+                    raise ProviderError(f"标记已读失败: {data}")
+                return {"ok": True, "read": read}
+            finally:
+                self._shutdown(client)
 
     def _trash_name(self, client) -> str | None:
         typ, boxes = client.list()
@@ -493,63 +528,65 @@ class QQProvider(BaseProvider):
         self, raw_ref: str, folder: str, destination: str, message_id: str = ""
     ) -> dict[str, Any]:
         target = self.resolve_folder(destination)
-        client = self._connect()
-        try:
-            client.select(quote_mailbox(folder or "INBOX"))
-            if "MOVE" in self._caps(client):
-                # 服务器原生支持 MOVE：一步到位，不产生 \Deleted 中间态。
-                typ, data = client.uid("MOVE", raw_ref, quote_mailbox(target))
+        with self._imap_lock:
+            client = self._connect()
+            try:
+                client.select(quote_mailbox(folder or "INBOX"))
+                if "MOVE" in self._caps(client):
+                    # 服务器原生支持 MOVE：一步到位，不产生 \Deleted 中间态。
+                    typ, data = client.uid("MOVE", raw_ref, quote_mailbox(target))
+                    if typ != "OK":
+                        raise ProviderError(f"移动到 {target} 失败: {data}")
+                    new_uid = self._parse_copyuid(data, raw_ref) or self._find_uid_by_message_id(
+                        client, target, message_id
+                    )
+                    return {
+                        "ok": True, "moved_to": target, "method": "imap-move",
+                        "new_ref": new_uid, "new_folder": target,
+                    }
+                typ, data = client.uid("COPY", raw_ref, quote_mailbox(target))
                 if typ != "OK":
                     raise ProviderError(f"移动到 {target} 失败: {data}")
+                client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
+                expunged = self._expunge_uid(client, raw_ref)
                 new_uid = self._parse_copyuid(data, raw_ref) or self._find_uid_by_message_id(
                     client, target, message_id
                 )
-                return {
-                    "ok": True, "moved_to": target, "method": "imap-move",
+                out: dict[str, Any] = {
+                    "ok": True, "moved_to": target, "method": "copy+delete",
                     "new_ref": new_uid, "new_folder": target,
                 }
-            typ, data = client.uid("COPY", raw_ref, quote_mailbox(target))
-            if typ != "OK":
-                raise ProviderError(f"移动到 {target} 失败: {data}")
-            client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
-            expunged = self._expunge_uid(client, raw_ref)
-            new_uid = self._parse_copyuid(data, raw_ref) or self._find_uid_by_message_id(
-                client, target, message_id
-            )
-            out: dict[str, Any] = {
-                "ok": True, "moved_to": target, "method": "copy+delete",
-                "new_ref": new_uid, "new_folder": target,
-            }
-            if not expunged:
-                out["note"] = "服务器不支持 UIDPLUS，原件只打了 \\Deleted 标记，未强制清除。"
-            return out
-        finally:
-            self._shutdown(client)
+                if not expunged:
+                    out["note"] = "服务器不支持 UIDPLUS，原件只打了 \\Deleted 标记，未强制清除。"
+                return out
+            finally:
+                self._shutdown(client)
 
     def delete(self, raw_ref: str, folder: str) -> dict[str, Any]:
         """Soft delete: move to the trash folder. Never expunges without a trash target."""
-        client = self._connect()
-        try:
-            client.select(quote_mailbox(folder or "INBOX"))
-            trash = self._trash_name(client)
-            if not trash:
+        with self._imap_lock:
+            client = self._connect()
+            try:
+                client.select(quote_mailbox(folder or "INBOX"))
+                trash = self._trash_name(client)
+                if not trash:
+                    client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
+                    return {
+                        "ok": True,
+                        "soft": True,
+                        "note": "未找到回收站文件夹，仅打了 \\Deleted 标记，邮件仍在服务器上，可在网页版恢复。",
+                    }
+                typ, data = client.uid("COPY", raw_ref, quote_mailbox(trash))
+                if typ != "OK":
+                    raise ProviderError(f"移入回收站失败: {data}")
                 client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
-                return {
-                    "ok": True,
-                    "soft": True,
-                    "note": "未找到回收站文件夹，仅打了 \\Deleted 标记，邮件仍在服务器上，可在网页版恢复。",
-                }
-            typ, data = client.uid("COPY", raw_ref, quote_mailbox(trash))
-            if typ != "OK":
-                raise ProviderError(f"移入回收站失败: {data}")
-            client.uid("STORE", raw_ref, "+FLAGS", "\\Deleted")
-            expunged = self._expunge_uid(client, raw_ref)
-            out: dict[str, Any] = {"ok": True, "moved_to": trash, "recoverable": True}
-            if not expunged:
-                out["note"] = "服务器不支持 UIDPLUS，原位置只打了 \\Deleted 标记；回收站里已有一份。"
-            return out
-        finally:
-            self._shutdown(client)
+                expunged = self._expunge_uid(client, raw_ref)
+                out: dict[str, Any] = {"ok": True, "moved_to": trash, "recoverable": True}
+                if not expunged:
+                    out["note"] = "服务器不支持 UIDPLUS，原位置只打了 \\Deleted 标记；回收站里已有一份。"
+                return out
+            finally:
+                self._shutdown(client)
 
 
 def _expand_uid_set(value: str) -> list[str]:

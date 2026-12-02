@@ -13,6 +13,7 @@
 
 - **QQ 邮箱**：IMAP/SMTP + 16 位授权码
 - **Outlook**：Microsoft Graph + OAuth2 设备码流（微软已停用密码登录，只能走这条）
+- **其他 IMAP/SMTP 邮箱**（阿里企业邮 / 网易企业邮与启航邮 / 163 / 126 / Gmail / iCloud / 自定义）：Web「账号管理 → 添加邮箱账号」，选预设填地址+授权码即可，立即生效；也可手写 `数据卷/accounts.env`（见 `.env.example`）
 - 跨账号统一工具面、SQLite 缓存与中文搜索、**AI 整理**（分类 / 优先级 / 摘要 / 待办）、完整读写、审计日志
 - 所有删除都是「移入回收站」，不物理抹除
 
@@ -74,7 +75,7 @@ docker compose logs -f mail-mcp
 （QQ 的「其他文件夹/邮件归档」「QQ邮件订阅」这些也会进缓存，缓存会变大）；
 也可以手写可读名，逗号分隔，例如 `INBOX,其他文件夹/邮件归档`。
 
-**端口只留在本机／局域网**：compose 默认把 8787/8788 绑在 `127.0.0.1`，不要映射到公网，也不要挂到 Cloudflare Tunnel。邮箱服务没必要对外。要在别的设备上开 Web 工作台，把 `.env` 的 `BIND_IP` 改成 `0.0.0.0` 或 NAS 内网 IP。
+**端口只留在本机／局域网**：compose 默认把 8787/8788 绑在 `127.0.0.1`，不要映射到公网，也不要挂到 Cloudflare Tunnel。邮箱服务没必要对外。要在别的设备上开 Web 工作台，把 `.env` 的 `BIND_IP` 改成 `0.0.0.0` 或 NAS 内网 IP。**BIND_IP 为非回环地址时必须同时设置有效 ACCESS_TOKEN，否则服务拒绝启动**（防止裸奔）。
 
 ### 一次性 Outlook 授权（二选一）
 
@@ -240,9 +241,10 @@ mail-mcp/
 │   ├── service.py            多账号路由 + 只读总闸 + 审计
 │   ├── triage.py             AI 整理数据准备 / 回写 / 可选 LLM
 │   ├── mcp_server.py         MCP 工具面
-│   ├── web.py                Web API
+│   ├── web.py                Web API（含 /api/accounts/add 通用邮箱接入）
+│   ├── accounts_file.py      通用邮箱账号持久化（accounts.env）与 IMAP/SMTP 预设
 │   ├── main.py               单容器双端口启动
 │   ├── cli.py                运维命令
-│   └── static/index.html     单文件 Web 工作台（无外链依赖，可离线用）
+│   └── static/               Web 工作台：index.html + style.css + app.js（无外链依赖，可离线用）
 └── data/                     运行时生成，不进 git
 ```

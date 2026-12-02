@@ -37,6 +37,20 @@ def _validate_email(key: str, address: str) -> None:
         raise ValueError(f"环境变量 {key} 不是合法邮箱地址: {address}")
 
 
+def _load_generic_accounts() -> dict[str, "QQAccount"]:
+    """加载数据卷 accounts.env 里的通用 IMAP/SMTP 账号（Web 页添加的落在这里）。"""
+    from .accounts_file import build_account, load_accounts
+
+    data_dir = Path(_s("DATA_DIR", "/data"))
+    out: dict[str, QQAccount] = {}
+    for name, data in load_accounts(data_dir).items():
+        try:
+            out[name] = build_account(name, data)
+        except Exception:
+            continue  # 单个账号配置坏掉不影响其他账号启动
+    return out
+
+
 @dataclass
 class AccountConfig:
     name: str
@@ -52,6 +66,10 @@ class QQAccount(AccountConfig):
     imap_port: int = 993
     smtp_host: str = "smtp.qq.com"
     smtp_port: int = 465
+
+
+# 通用 IMAP/SMTP 账号与 QQAccount 同构（阿里企业邮 / 163 / Gmail 等直接复用）。
+GenericAccount = QQAccount
 
 
 @dataclass
@@ -107,20 +125,25 @@ class Settings:
 
         accounts: dict[str, AccountConfig] = {}
         # QQ_ENABLED 不写也能用：只要有账号+授权码就自动启用，免得“只有 QQ_ADDRESS 却看不到账号”。
-        qq_enabled = _b("QQ_ENABLED") or bool(_s("QQ_ADDRESS") and _s("QQ_AUTH_CODE"))
-        if qq_enabled:
-            qq_address = _s("QQ_ADDRESS")
-            _validate_email("QQ_ADDRESS", qq_address)
-            accounts["qq"] = QQAccount(
-                name="qq",
-                display_name=_s("QQ_DISPLAY_NAME", "QQ 邮箱"),
-                address=qq_address,
-                auth_code=_s("QQ_AUTH_CODE"),
-                imap_host=_s("QQ_IMAP_HOST", "imap.qq.com"),
-                imap_port=_port("QQ_IMAP_PORT", 993),
-                smtp_host=_s("QQ_SMTP_HOST", "smtp.qq.com"),
-                smtp_port=_port("QQ_SMTP_PORT", 465),
-            )
+        # QQ 走专属 KEY（QQ_ADDRESS 等）以保持向后兼容；其余 IMAP/SMTP 邮箱
+        # （阿里企业邮 / 163 / Gmail…）用 ACCT_<名字>_* 一组环境变量，由 accounts_file 持久化。
+        for name, cfg in _load_generic_accounts().items():
+            accounts[name] = cfg
+        if "qq" not in accounts:
+            qq_enabled = _b("QQ_ENABLED") or bool(_s("QQ_ADDRESS") and _s("QQ_AUTH_CODE"))
+            if qq_enabled:
+                qq_address = _s("QQ_ADDRESS")
+                _validate_email("QQ_ADDRESS", qq_address)
+                accounts["qq"] = QQAccount(
+                    name="qq",
+                    display_name=_s("QQ_DISPLAY_NAME", "QQ 邮箱"),
+                    address=qq_address,
+                    auth_code=_s("QQ_AUTH_CODE"),
+                    imap_host=_s("QQ_IMAP_HOST", "imap.qq.com"),
+                    imap_port=_port("QQ_IMAP_PORT", 993),
+                    smtp_host=_s("QQ_SMTP_HOST", "smtp.qq.com"),
+                    smtp_port=_port("QQ_SMTP_PORT", 465),
+                )
         outlook_enabled = _b("OUTLOOK_ENABLED") or bool(_s("AZURE_CLIENT_ID"))
         if outlook_enabled:
             outlook_address = _s("OUTLOOK_ADDRESS")
@@ -154,3 +177,12 @@ class Settings:
 
 
 settings = Settings.load()
+
+# 绑定到非回环地址时必须设置有效访问令牌：
+# 否则局域网/公网任何人都能读邮件、发信、删信，"别挂公网"不能只靠注释约定。
+if settings.bind_host not in ("127.0.0.1", "localhost", "::1"):
+    if not settings.access_token or settings.access_token == "change-me-to-a-long-random-string":
+        raise SystemExit(
+            f"BIND_IP={settings.bind_host} 为非回环地址，但未配置有效 ACCESS_TOKEN。"
+            "请在 .env 设置随机长令牌，或改回 127.0.0.1。"
+        )

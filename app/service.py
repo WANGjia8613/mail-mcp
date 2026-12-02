@@ -35,10 +35,11 @@ class MailService:
         self.tokens = tokens or get_token_manager(self.settings)
         self.providers: dict[str, BaseProvider] = {}
         for name, cfg in self.settings.accounts.items():
-            if name == "qq":
-                self.providers[name] = QQProvider(cfg)  # type: ignore[arg-type]
-            elif name == "outlook":
+            if name == "outlook":
                 self.providers[name] = GraphProvider(cfg, self.settings, self.tokens)  # type: ignore[arg-type]
+            else:
+                # qq 及全部通用 IMAP/SMTP 账号（阿里企业邮/163/Gmail…）共用 QQProvider
+                self.providers[name] = QQProvider(cfg)  # type: ignore[arg-type]
         if "qq" in self.providers:
             # 早期版本把中文文件夹按服务器原始名（&UXZO...-）入库，启动时统一改成可读名
             self.db.normalize_folder_labels(imap_utf7_decode)
@@ -60,6 +61,7 @@ class MailService:
                 item["auth_status"] = self.tokens.status().get("status", "idle")
             else:
                 item["authorized"] = bool(getattr(cfg, "auth_code", ""))
+                item["type"] = "IMAP/SMTP"
             out.append(item)
         return out
 
@@ -112,7 +114,7 @@ class MailService:
         return count
 
     def sync(self, account: str = "", limit: int | None = None) -> dict[str, Any]:
-        limit = limit or self.settings.sync_limit
+        limit = max(1, min(int(limit or self.settings.sync_limit), 5000))  # clamp，防止 Web 传超大值
         result: dict[str, Any] = {}
         for name, provider in self.providers.items():
             if account and name != account:
@@ -288,13 +290,16 @@ class MailService:
             if new_id:
                 self.db.mark_deleted(mail_id)
             else:
-                result["note"] = "已移动，但没能在目标文件夹定位到对应记录，本地缓存按删除处理。"
+                # 找不到新记录时**不要**标删源记录：邮件其实已在服务器目标文件夹，
+                # 标删会让它从 Web 列表消失直到下次同步。保留缓存并提示。
+                result["note"] = "已移动，但没能在目标文件夹定位到对应记录；本地保留源记录，下次同步后自动对齐。"
         else:
             # 服务器没说移到哪了：宁可保留缓存，也不要凭空删掉一条
             result.setdefault("note", "服务器未返回目标文件夹信息，本地缓存保持不变，建议再同步一次。")
         if new_id:
             result["new_mail_id"] = new_id
-        elif new_folder:
+        elif new_folder and not result.get("note"):
+            # 仅在确认新位置却没迁成 id 的极端分支才标删；普通找不到的情况上面已保留
             self.db.mark_deleted(mail_id)
         self.db.audit(
             "move_mail", account, {"mail_id": mail_id, "to": destination}, result
@@ -321,7 +326,8 @@ class MailService:
         if not attachment_dir.exists():
             return {"removed": removed}
         known: set[str] = set()
-        for mail in self.db.list_mails(limit=500):
+        # 遍历全部缓存（而非只看最近 500 封）：邮件多于 500 时老邮件的附件不能被误删
+        for mail in self.db.list_mails(limit=500, include_deleted=True):
             known.add(re.sub(r"[^A-Za-z0-9_-]", "_", mail["id"])[-40:])
         for path in attachment_dir.iterdir():
             if path.is_file() and path.name.split("_", 1)[0] not in known:

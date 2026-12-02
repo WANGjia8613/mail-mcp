@@ -478,7 +478,7 @@ async function loadAccounts(){
     const counts = s.counts || {};
     $('#acctGrid').innerHTML = a.accounts.map(ac => {
       const c = counts[ac.name] || {total: 0, unread: 0};
-      const kind = ac.name === 'outlook' ? 'Outlook · Microsoft Graph' : 'QQ · IMAP + SMTP';
+      const kind = ac.name === 'outlook' ? 'Outlook · Microsoft Graph' : (ac.name === 'qq' ? 'QQ · IMAP + SMTP' : `${esc(ac.display_name || ac.name)} · IMAP + SMTP`);
       return `<div class="card">
         <div class="acct-head"><div class="acct-avatar">${esc((ac.display_name || ac.name).slice(0, 1))}</div><div><b>${esc(ac.display_name || ac.name)}</b><div class="muted">${esc(ac.address || '未配置地址')}</div></div></div>
         <div class="kv"><span>标识</span><span>${esc(ac.name)}</span></div>
@@ -497,6 +497,57 @@ async function loadAccounts(){
     document.querySelectorAll('#acctGrid [data-goto-admin]').forEach(b => b.onclick = () => document.querySelector('.nav button[data-view="admin"]').click());
   } catch(e){ toast('账号加载失败：' + e.message, true); }
 }
+
+/* ---------- 添加通用邮箱账号 ---------- */
+let acctPresets = {};
+async function openAddAcct(){
+  const mask = $('#addAcctModal');
+  mask.style.display = 'grid';
+  // 每次重新打开都是新账号流程，避免上次取消后残留的地址/授权码混入新预设。
+  ['aaName','aaDisplay','aaAddress','aaAuth'].forEach(id => $('#'+id).value = '');
+  if (!Object.keys(acctPresets).length) {
+    try { acctPresets = (await api('/api/accounts/presets')).presets; }
+    catch(e){ toast('预设加载失败：' + e.message, true); }
+  }
+  $('#aaPreset').innerHTML = Object.entries(acctPresets).map(([k,p]) => `<option value="${k}">${esc(p.label)}</option>`).join('');
+  applyPreset();
+}
+function applyPreset(){
+  const p = acctPresets[$('#aaPreset').value] || {};
+  $('#aaImapHost').value = p.imap_host || '';
+  $('#aaImapPort').value = p.imap_port || 993;
+  $('#aaSmtpHost').value = p.smtp_host || '';
+  $('#aaSmtpPort').value = p.smtp_port || 465;
+  $('#aaHint').textContent = p.hint || '';
+  // 预设名可直接当标识默认值（custom 除外）；QQ 走 qq_imap，避免撞保留名 qq。
+  // 用户切换预设时，若标识仍是空白或上一个自动值，就跟着切换；用户手写的其他标识不覆盖。
+  const key = $('#aaPreset').value;
+  const suggested = key === 'qq' ? 'qq_imap' : key;
+  const autoNames = new Set([...Object.keys(acctPresets).filter(k => k !== 'custom'), 'qq_imap']);
+  if (key !== 'custom' && (!$('#aaName').value || autoNames.has($('#aaName').value))) {
+    $('#aaName').value = suggested;
+  }
+}
+$('#btnAddAcct').onclick = openAddAcct;
+$('#aaPreset').onchange = applyPreset;
+$('#aaCancel').onclick = () => { $('#addAcctModal').style.display = 'none'; };
+$('#addAcctModal').onclick = e => { if (e.target === $('#addAcctModal')) $('#addAcctModal').style.display = 'none'; };
+$('#aaSubmit').onclick = e => busy(e.currentTarget, async () => {
+  const payload = {
+    name: $('#aaName').value.trim(), display_name: $('#aaDisplay').value.trim(),
+    address: $('#aaAddress').value.trim(), auth_code: $('#aaAuth').value,
+    imap_host: $('#aaImapHost').value.trim(), imap_port: Number($('#aaImapPort').value) || 993,
+    smtp_host: $('#aaSmtpHost').value.trim(), smtp_port: Number($('#aaSmtpPort').value) || 465,
+  };
+  if (!payload.name || !payload.address || !payload.auth_code) return toast('标识、地址、授权码为必填', true);
+  try {
+    await api('/api/accounts/add', j('POST', payload));
+    $('#addAcctModal').style.display = 'none';
+    ['aaName','aaDisplay','aaAddress','aaAuth'].forEach(id => $('#'+id).value = '');
+    toast('已添加：' + payload.name + '，可直接测试连接或同步');
+    loadAccounts(); loadStatus();
+  } catch(e){ toast(e.message, true); }
+});
 
 async function loadAuth(){
   try { const d = await api('/api/auth/outlook'); const a = d.auth;

@@ -4,11 +4,14 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any
 
 from app import triage
+from app.accounts_file import AccountError, add_account, load_accounts
 from app.config import QQAccount, OutlookAccount, Settings
 from app.db import Database
 from app.imap_name import imap_utf7_decode
@@ -388,14 +391,15 @@ class ServiceWriteTest(unittest.TestCase):
         self.assertIn("note", out)
         self.assertEqual(db.counts()["fake"]["total"], 1)
 
-    def test_move_marks_deleted_when_target_not_locatable(self) -> None:
+    def test_move_keeps_source_when_target_not_locatable(self) -> None:
+        """移动后找不到新记录时保留源缓存（修复：旧行为标删会让邮件从列表消失）。"""
         svc, fake, db = make_service()
         fake.server["INBOX"] = [make_mail("1", thread="<m@x>")]
         svc.sync()
         fake.move_returns["move"] = {"ok": True, "new_folder": "Archive"}
         out = svc.move(make_mail_id("fake", "INBOX", "1"), "Archive")
         self.assertIn("note", out)
-        self.assertEqual(db.counts().get("fake", {}).get("total", 0), 0)
+        self.assertEqual(db.counts().get("fake", {}).get("total", 0), 1)
 
     def test_delete_requires_confirm(self) -> None:
         svc, fake, db = make_service()
@@ -614,6 +618,111 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(Settings.load().bind_host, "127.0.0.1")
         finally:
             os.environ = old
+
+
+class AccountFileTests(unittest.TestCase):
+    def _payload(self, **changes) -> dict[str, Any]:
+        payload = dict(
+            name="iCloud", address="me@icloud.com", auth_code="app-password",
+            display_name="iCloud", imap_host="imap.mail.me.com", imap_port=993,
+            smtp_host="smtp.mail.me.com", smtp_port=587, existing={},
+        )
+        payload.update(changes)
+        return payload
+
+    def test_add_normalizes_name_and_round_trips(self) -> None:
+        with tempfile.TemporaryDirectory() as data_dir:
+            summary = add_account(Path(data_dir), **self._payload())
+            self.assertEqual(summary["name"], "icloud")
+            saved = load_accounts(Path(data_dir))["icloud"]
+            self.assertEqual(saved["SMTP_PORT"], "587")
+            self.assertNotIn("app-password", summary.values())
+
+    def test_add_rejects_newline_injection(self) -> None:
+        for field in ("auth_code", "display_name"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as data_dir:
+                payload = self._payload(name=f"bad_{field}")
+                payload[field] = "bad\nACCT_hack_ADDRESS=x@y.com"
+                with self.assertRaises(AccountError):
+                    add_account(Path(data_dir), **payload)
+                self.assertEqual(load_accounts(Path(data_dir)), {})
+
+
+class ImapConcurrencyTests(unittest.TestCase):
+    def _provider(self) -> QQProvider:
+        return QQProvider(QQAccount(
+            name="test", display_name="测试邮箱", address="me@example.com", auth_code="x",
+        ))
+
+    def test_nested_folder_lookup_does_not_deadlock(self) -> None:
+        provider = self._provider()
+
+        class FakeClient:
+            def list(self):
+                return "OK", []
+
+            def close(self):
+                pass
+
+            def logout(self):
+                pass
+
+        errors = []
+
+        def nested_lock_call() -> None:
+            try:
+                with patch.object(provider, "_connect", return_value=FakeClient()):
+                    with provider._imap_lock:
+                        provider.list_folders()  # sync -> resolve_folder 会走这条嵌套路径
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        worker = threading.Thread(target=nested_lock_call, daemon=True)
+        worker.start()
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive(), "嵌套 IMAP 锁调用发生死锁")
+        self.assertEqual(errors, [])
+
+    def test_read_states_uses_imap_lock(self) -> None:
+        provider = self._provider()
+        with patch.object(provider, "_imap_lock") as lock, \
+                patch.object(provider, "_connect", side_effect=ProviderError("stop")):
+            with self.assertRaises(ProviderError):
+                provider.read_states()
+            lock.__enter__.assert_called_once_with()
+            lock.__exit__.assert_called_once()
+
+
+class SmtpTransportTests(unittest.TestCase):
+    def _provider(self, port: int) -> QQProvider:
+        return QQProvider(QQAccount(
+            name="test", display_name="测试邮箱", address="me@example.com",
+            auth_code="app-password", smtp_host="smtp.example.com", smtp_port=port,
+        ))
+
+    def _send(self, provider: QQProvider) -> None:
+        provider.send(SendPayload(to=["to@example.com"], subject="s", body="b"))
+
+    def test_port_587_uses_starttls(self) -> None:
+        with patch("app.provider_qq.smtplib.SMTP") as smtp_cls, \
+                patch("app.provider_qq.smtplib.SMTP_SSL") as ssl_cls:
+            smtp = smtp_cls.return_value.__enter__.return_value
+            self._send(self._provider(587))
+            smtp.ehlo.assert_called()
+            smtp.starttls.assert_called_once_with()
+            smtp.login.assert_called_once_with("me@example.com", "app-password")
+            smtp.send_message.assert_called_once()
+            ssl_cls.assert_not_called()
+
+    def test_port_465_uses_implicit_tls(self) -> None:
+        with patch("app.provider_qq.smtplib.SMTP") as smtp_cls, \
+                patch("app.provider_qq.smtplib.SMTP_SSL") as ssl_cls:
+            smtp = ssl_cls.return_value.__enter__.return_value
+            self._send(self._provider(465))
+            smtp.starttls.assert_not_called()
+            smtp.login.assert_called_once_with("me@example.com", "app-password")
+            smtp.send_message.assert_called_once()
+            smtp_cls.assert_not_called()
 
 
 if __name__ == "__main__":
