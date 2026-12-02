@@ -92,7 +92,18 @@ function hideLogin(){
   $('#token').classList.remove('token-bad');
 }
 async function api(path, opts = {}){
-  const res = await fetch(path, {...opts, headers: {'Content-Type':'application/json','Authorization':'Bearer ' + token, ...(opts.headers || {})}});
+  // 任何接口都不允许无限转圈：25 秒没回就主动 abort，提示可读的中文错误
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25000);
+  let res;
+  try {
+    res = await fetch(path, {...opts, signal: ctrl.signal, headers: {'Content-Type':'application/json','Authorization':'Bearer ' + token, ...(opts.headers || {})}});
+  } catch (e) {
+    clearTimeout(timer);
+    if (e && e.name === 'AbortError') throw new Error('请求超时（25 秒没响应），服务端可能正在同步邮箱，稍后重试');
+    throw new Error('网络请求失败：' + (e && e.message ? e.message : '未知错误'));
+  }
+  clearTimeout(timer);
   let data;
   try { data = await res.json(); } catch(e) { throw new Error(res.statusText); }
   if (res.status === 401) {

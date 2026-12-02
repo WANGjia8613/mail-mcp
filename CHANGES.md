@@ -1,5 +1,29 @@
 # 变更记录
 
+## 0.1.6 — 修复 Outlook token 刷新把整个 Web 拖死（Failed to fetch）
+
+**现象**：网页能打开，但 `/api/status`、`/api/accounts` 一直不返回，浏览器报 `Failed to fetch`；
+而 `/api/mails`、`/api/todos` 仍是 3~6ms 正常返回。
+
+**根因**：`GraphTokenManager.get_token()` 在**持有全局 RLock** 的情况下调用
+`msal.acquire_token_silent()`，而 MSAL 默认**不给网络请求设超时**。当 accesstoken 过期、
+到 `login.microsoftonline.com` 的 TCP 连接被黑洞（国内常见，实测重传 13 次、挂了几十分钟）时，
+这把锁被长期占用 → 所有读 Outlook 状态的接口全部排队卡死。
+
+**修复**：
+
+1. `get_token()` 给 MSAL 传 `timeout=12`（一路传给底层 requests），网络不通时最多等 12 秒；
+   异常统一转成 `TokenError`，不再往上抛裸网络异常。
+2. 刷新失败后进入 **90 秒冷却**：冷却期内直接返回上次的错误文案，不再每个请求都去撞墙。
+3. `has_token()` / `status()` 改成**非阻塞取锁**（最多等 0.5 秒），抢不到就返回上次缓存结果
+   —— Web 查授权状态永远不会被刷新请求拖住。
+4. 前端 `api()` 加 **25 秒 AbortController 超时**，超时提示「请求超时（25 秒没响应）」，
+   不再是浏览器原生的 `Failed to fetch`。
+5. `status()` 多返回 `last_error`，方便在页面上看出「授权在、但刷新失败」和「授权没了」的区别。
+
+**验证**：`/api/status`、`/api/accounts` 从「无限挂起」变成 3~7ms 返回；
+Outlook 连接测试 1.5 秒成功（`jiayi6274@outlook.com`）；并发 3 轮 status+accounts 均在 6ms 内。
+
 ## 0.1.5 — 打磨：返回结构一致、AI 结果夹取、非 root 运行、Web 批量操作与 CI
 
 这一版没有改架构，全部是“能用但还差点意思”的地方。共 4 组：
