@@ -136,7 +136,28 @@ if (btnFilter) btnFilter.onclick = () => {
 };
 $('#loginMask').addEventListener('click', e => { if (e.target === $('#loginMask') && token) hideLogin(); });
 if (!token) showLogin();
+
+/* ---------- 手机端汉堡菜单：导航收进抽屉 ---------- */
+function setNavOpen(open){
+  document.body.classList.toggle('nav-open', !!open);
+  const b = $('#btnNav');
+  if (b) { b.setAttribute('aria-expanded', open ? 'true' : 'false'); b.setAttribute('aria-label', open ? '关闭导航菜单' : '打开导航菜单'); }
+}
+const navOpen = () => document.body.classList.contains('nav-open');
+if ($('#btnNav')) {
+  $('#btnNav').onclick = e => { e.preventDefault(); e.stopPropagation(); setNavOpen(!navOpen()); };
+  /* 点抽屉外面 / 点遮罩 / Esc 都收起 */
+  document.addEventListener('click', e => {
+    if (!navOpen()) return;
+    if (e.target.closest && (e.target.closest('.nav') || e.target.closest('#btnNav'))) return;
+    setNavOpen(false);
+  });
+  document.addEventListener('keydown', e => { if ((e.key === 'Escape' || e.keyCode === 27) && navOpen()) setNavOpen(false); });
+  window.addEventListener('resize', () => { if (innerWidth > 720 && navOpen()) setNavOpen(false); });
+}
+
 document.querySelectorAll('nav button, .nav button').forEach(b => b.onclick = () => {
+  setNavOpen(false);
   document.querySelectorAll('.nav button').forEach(x => { x.classList.remove('on'); x.removeAttribute('aria-current'); });
   document.querySelectorAll('.view').forEach(x => x.classList.remove('on'));
   b.classList.add('on'); b.setAttribute('aria-current', 'page'); $('#view-' + b.dataset.view).classList.add('on');
