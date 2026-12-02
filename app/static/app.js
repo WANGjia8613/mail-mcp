@@ -438,6 +438,21 @@ function fitHtmlFrame(f){
   let scale = 1;
   if (wide > avail + 2) scale = Math.max(0.4, avail / wide);
   if (scale < 1) de.style.zoom = String(Number(scale.toFixed(3)));
+  // 邮件自带的 <style> 里也可能写死超大字号（营销模板常见 40~56px），只靠 CSS 选择器压不住，
+  // 这里直接改 CSSOM。
+  try {
+    for (const sheet of doc.styleSheets) {
+      let rules = null;
+      try { rules = sheet.cssRules; } catch(e) { continue; }
+      if (!rules) continue;
+      for (const rule of rules) {
+        if (rule.style && rule.style.fontSize) {
+          const fs = parseFloat(rule.style.fontSize);
+          if (fs > 26) rule.style.fontSize = '22px';
+        }
+      }
+    }
+  } catch(e){}
   // 超大内联字号（营销邮件常见 36~48px）在窄屏会一个字一行，这里收敛一下
   try {
     const big = de.querySelectorAll('[style*="font-size"]');
