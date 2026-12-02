@@ -105,6 +105,13 @@ $('#saveToken').onclick = () => {
 };
 $('#token').addEventListener('keydown', e => { if (e.key === 'Enter') $('#saveToken').click(); });
 $('#btnToken').onclick = () => showLogin();
+/* 手机端：高级筛选默认收起，☰ 展开 */
+const btnFilter = $('#btnFilter');
+if (btnFilter) btnFilter.onclick = () => {
+  const bar = document.querySelector('.filter-bar');
+  const open = bar.classList.toggle('open');
+  btnFilter.setAttribute('aria-expanded', String(open));
+};
 $('#loginMask').addEventListener('click', e => { if (e.target === $('#loginMask') && token) hideLogin(); });
 if (!token) showLogin();
 document.querySelectorAll('nav button, .nav button').forEach(b => b.onclick = () => {
