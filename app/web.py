@@ -107,6 +107,11 @@ async def security_headers(request: Request, call_next):
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'",
     )
+    # 静态资源每次都回源校验（ETag → 304）：否则浏览器可能混用旧的 style.css/app.js
+    # 和新的 index.html，页面会变成没样式的一堆原始元素。
+    path = request.url.path
+    if path == "/" or path.endswith((".css", ".js", ".html")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
 

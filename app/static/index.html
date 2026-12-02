@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mail-mcp · Mail Studio</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='6' fill='%232b6cff'/><path d='M5 8.5A1.5 1.5 0 0 1 6.5 7h11A1.5 1.5 0 0 1 19 8.5v7a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 15.5v-7Z' fill='none' stroke='white' stroke-width='1.6'/><path d='m6 8 6 4.5L18 8' fill='none' stroke='white' stroke-width='1.6'/></svg>">
-<link rel="stylesheet" href="style.css">
-<script src="app.js" defer></script>
+<link rel="stylesheet" href="style.css?v=20261202c">
+<script src="app.js?v=20261202c" defer></script>
 </head>
 <body>
 <div class="app">
@@ -69,9 +69,9 @@
           <input id="q" class="f-q" placeholder="搜索主题 / 发件人 / 正文" aria-label="搜索">
           <select id="acct" class="f-sel" aria-label="账号"><option value="">全部账号</option></select>
           <select id="folder" class="f-sel" aria-label="文件夹"><option value="">全部文件夹</option></select>
-          <label class="check-label muted"><input id="unread" type="checkbox"> 只看未读</label>
+          <label class="check-label muted"><input id="unread" type="checkbox"> 未读</label>
           <button id="btnSearch" class="primary">搜索</button>
-          <button id="btnTest">测试连接</button>
+          <button id="btnTest" class="quiet" title="测试连接" aria-label="测试连接">⚡</button>
           <span class="f-sep" aria-hidden="true"></span>
           <label class="check-label muted"><input id="autoSync" type="checkbox"> 自动同步</label>
           <select id="syncEvery" class="f-sel f-narrow" aria-label="自动同步间隔">
