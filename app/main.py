@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 
 import uvicorn
 from starlette.responses import Response
@@ -44,12 +45,14 @@ def build_mcp_app():
 
 
 async def serve() -> None:
+    logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     level = settings.log_level.lower()
+    host = settings.bind_host
     mcp_server = uvicorn.Server(
-        uvicorn.Config(build_mcp_app(), host="0.0.0.0", port=8787, log_level=level, lifespan="on")
+        uvicorn.Config(build_mcp_app(), host=host, port=8787, log_level=level, lifespan="on")
     )
     web_server = uvicorn.Server(
-        uvicorn.Config(web_app, host="0.0.0.0", port=8788, log_level=level)
+        uvicorn.Config(web_app, host=host, port=8788, log_level=level)
     )
     # Two servers in one loop: whichever one catches SIGTERM stops both.
     def stop_all(sig, frame):

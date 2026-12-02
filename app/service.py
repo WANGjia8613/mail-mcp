@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import base64
+import logging
 import re
-import time
 from datetime import datetime, timezone
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from .config import Settings, settings as default_settings
 from .db import Database
@@ -40,7 +42,6 @@ class MailService:
         if "qq" in self.providers:
             # 早期版本把中文文件夹按服务器原始名（&UXZO...-）入库，启动时统一改成可读名
             self.db.normalize_folder_labels(imap_utf7_decode)
-        self._status_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     # ---------- accounts ----------
 
@@ -68,7 +69,6 @@ class MailService:
             result = provider.test_connection()
         except (TokenError, ProviderError) as exc:
             result = {"ok": False, "account": name, "error": str(exc)}
-        self._status_cache[name] = (time.time(), result)
         self.db.audit("test_account", name, {}, result)
         return result
 
@@ -153,9 +153,14 @@ class MailService:
                     "refs": refs,
                 }
                 continue
-            except (TokenError, ProviderError) as exc:
+            except TokenError as exc:
+                logger.warning("Outlook token unavailable for account %s: %s", name, exc)
+                result[name] = {"ok": False, "error": str(exc)}
+            except ProviderError as exc:
+                logger.warning("Provider error syncing account %s: %s", name, exc)
                 result[name] = {"ok": False, "error": str(exc)}
             except Exception as exc:  # noqa: BLE001 - 一个账号失败不该带崩整轮同步
+                logger.exception("Unexpected error syncing account %s", name)
                 result[name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         self.db.audit("sync", account, {"limit": limit}, result)
         return result
@@ -308,6 +313,21 @@ class MailService:
 
     def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
         return self.db.audit_log(limit)
+
+    def cleanup_attachments(self) -> dict[str, Any]:
+        """删除本地缓存邮件对应的孤立附件文件；DB 记录仍保留审计轨迹。"""
+        removed = 0
+        attachment_dir = self.settings.attachment_dir
+        if not attachment_dir.exists():
+            return {"removed": removed}
+        known: set[str] = set()
+        for mail in self.db.list_mails(limit=500):
+            known.add(re.sub(r"[^A-Za-z0-9_-]", "_", mail["id"])[-40:])
+        for path in attachment_dir.iterdir():
+            if path.is_file() and path.name.split("_", 1)[0] not in known:
+                path.unlink()
+                removed += 1
+        return {"removed": removed}
 
     def counts(self) -> dict[str, Any]:
         return self.db.counts(list(self.providers))

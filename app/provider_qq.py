@@ -108,7 +108,7 @@ class QQProvider(BaseProvider):
 
     def _connect(self) -> imaplib.IMAP4_SSL:
         try:
-            client = imaplib.IMAP4_SSL(self.cfg.imap_host, self.cfg.imap_port)
+            client = imaplib.IMAP4_SSL(self.cfg.imap_host, self.cfg.imap_port, timeout=30)
             client.login(self.cfg.address, self.cfg.auth_code)
             try:
                 client._simple_command(

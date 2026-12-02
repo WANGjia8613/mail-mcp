@@ -63,6 +63,9 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_mails_date ON mails(date DESC);
                 CREATE INDEX IF NOT EXISTS idx_mails_account ON mails(account, folder);
+                CREATE INDEX IF NOT EXISTS idx_mails_thread ON mails(thread_id);
+                CREATE INDEX IF NOT EXISTS idx_mails_deleted ON mails(deleted);
+                CREATE INDEX IF NOT EXISTS idx_mails_read ON mails(account, folder, is_read);
                 CREATE VIRTUAL TABLE IF NOT EXISTS mails_fts USING fts5(
                     mail_id UNINDEXED, subject, sender, body_text, tokenize='unicode61'
                 );
@@ -81,6 +84,7 @@ class Database:
                     model TEXT,
                     updated_at TEXT
                 );
+                CREATE INDEX IF NOT EXISTS idx_triage_mail ON triage(mail_id);
                 CREATE TABLE IF NOT EXISTS audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts TEXT,
@@ -162,8 +166,17 @@ class Database:
         where = " AND ".join(clauses)
 
         if q:
-            # LIKE 覆盖中英文子串；FTS5 表仍随写入维护，供后续大数据量时切换。
-            for term in [t for t in str(q).split() if t]:
+            terms = [t for t in str(q).split() if t]
+            fts_terms = [t for t in terms if t.isascii() and any(c.isalnum() for c in t)]
+            like_terms = [t for t in terms if t not in fts_terms]
+            if fts_terms:
+                match = " ".join(
+                    '"' + t.replace('"', '""') + '"' for t in fts_terms
+                )
+                where += " AND id IN (SELECT mail_id FROM mails_fts WHERE mails_fts MATCH ?)"
+                args.append(match)
+            # LIKE 兜底中文子串；FTS5 对中文分词不如直接子串匹配稳定。
+            for term in like_terms:
                 where += " AND (subject LIKE ? OR sender LIKE ? OR body_text LIKE ?)"
                 like = f"%{term}%"
                 args.extend([like, like, like])
@@ -424,7 +437,7 @@ class Database:
             args.append(max(1, min(int(limit or 30), 100)))
             return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
-    def audit(self, tool: str, account: str, args: Any, result: Any) -> None:
+    def audit(self, tool: str, account: str, args: Any, result: Any, keep: int = 1000) -> None:
         with self.session() as conn:
             conn.execute(
                 "INSERT INTO audit(ts, tool, account, args, result) VALUES (?,?,?,?,?)",
@@ -434,6 +447,11 @@ class Database:
                     json.dumps(result, ensure_ascii=False, default=str)[:2000],
                 ),
             )
+            if keep > 0:
+                conn.execute(
+                    "DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY id DESC LIMIT ?)",
+                    (keep,),
+                )
 
     def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.session() as conn:

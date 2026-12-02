@@ -24,6 +24,9 @@ from app.provider_qq import (
     quote_mailbox,
 )
 from app.service import MailService, WriteBlocked
+from app.mcp_server import service
+from app.web import SendBody, app as web_app
+from fastapi.testclient import TestClient
 
 
 def make_mail(uid: str, folder: str = "INBOX", subject: str = "s", read: bool = False,
@@ -216,6 +219,13 @@ class DatabaseTest(unittest.TestCase):
         self.db.upsert_mails([make_mail("1"), make_mail("2", read=True)])
         self.assertEqual(self.db.counts()["fake"], {"total": 2, "unread": 1})
 
+    def test_search_uses_fts_for_ascii_and_like_for_chinese(self) -> None:
+        mail = make_mail("1", subject="Invoice 123", thread="<i@x>")
+        mail.body_text = "账单 reminder"
+        self.db.upsert_mails([mail])
+        self.assertEqual(len(self.db.list_mails(q="Invoice", limit=10)), 1)
+        self.assertEqual(len(self.db.list_mails(q="账单", limit=10)), 1)
+
     def test_prune_missing_marks_only_gone(self) -> None:
         self.db.upsert_mails([make_mail("1"), make_mail("2"), make_mail("3")])
         pruned = self.db.prune_missing("fake", "INBOX", {"1", "3"})
@@ -342,6 +352,20 @@ class ServiceWriteTest(unittest.TestCase):
         out = svc.get_attachment(make_mail_id("fake", "INBOX", "1"), "small.txt")
         self.assertNotIn("skipped", out)
         self.assertTrue(out.get("saved_path"))
+
+    def test_cleanup_removes_attachment_for_deleted_mail(self) -> None:
+        svc, fake, db = make_service()
+        fake.attachment = Attachment(
+            mail_id="x", name="small.txt", content_type="text/plain",
+            size=2, content_base64="aGk=",
+        )
+        mid = make_mail_id("fake", "INBOX", "1")
+        out = svc.get_attachment(mid, "small.txt")
+        path = Path(out["saved_path"])
+        svc.delete(mid, confirm=True)
+        cleaned = svc.cleanup_attachments()
+        self.assertEqual(cleaned["removed"], 1)
+        self.assertFalse(path.exists())
 
     def test_move_relocates_with_new_ref(self) -> None:
         svc, fake, db = make_service()
@@ -511,6 +535,37 @@ class GraphContractTest(unittest.TestCase):
         self.assertTrue(out["recoverable"])
 
 
+class WebApiTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = temp_settings()
+        self.db = Database(self.cfg.db_path)
+        service.db = self.db
+        service.providers = {}
+        self.client = TestClient(web_app)
+
+    def test_status_ok(self) -> None:
+        response = self.client.get("/api/status")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["ok"])
+
+    def test_batch_requires_mail_ids(self) -> None:
+        response = self.client.post("/api/batch", json={"action": "read", "mail_ids": []})
+        self.assertEqual(response.status_code, 422)
+        self.assertFalse(response.json()["ok"])
+
+    def test_batch_rejects_unknown_action(self) -> None:
+        response = self.client.post(
+            "/api/batch", json={"action": "trash", "mail_ids": ["fake:1"]}
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_send_body_splits_recipient_strings(self) -> None:
+        body = SendBody(to="a@b.com; c@d.com", cc="", bcc=[])
+        self.assertEqual(body.to, ["a@b.com", "c@d.com"])
+        self.assertEqual(body.cc, [])
+        self.assertEqual(body.bcc, [])
+
+
 class ConfigTest(unittest.TestCase):
     def test_qq_auto_enabled_without_flag(self) -> None:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("QQ_", "OUTLOOK_", "AZURE_", "DATA_DIR"))}
@@ -531,6 +586,32 @@ class ConfigTest(unittest.TestCase):
         os.environ = env  # type: ignore[assignment]
         try:
             self.assertNotIn("qq", Settings.load().accounts)
+        finally:
+            os.environ = old
+
+    def test_invalid_email_address_rejected(self) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("QQ_", "OUTLOOK_", "AZURE_", "DATA_DIR"))}
+        env.update({
+            "QQ_ENABLED": "true",
+            "QQ_ADDRESS": "not-an-email",
+            "QQ_AUTH_CODE": "abc",
+            "DATA_DIR": tempfile.mkdtemp(),
+        })
+        old = os.environ
+        os.environ = env  # type: ignore[assignment]
+        try:
+            with self.assertRaises(ValueError):
+                Settings.load()
+        finally:
+            os.environ = old
+
+    def test_default_bind_host_is_loopback(self) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("QQ_", "OUTLOOK_", "AZURE_", "DATA_DIR", "BIND_IP"))}
+        env.update({"DATA_DIR": tempfile.mkdtemp()})
+        old = os.environ
+        os.environ = env  # type: ignore[assignment]
+        try:
+            self.assertEqual(Settings.load().bind_host, "127.0.0.1")
         finally:
             os.environ = old
 

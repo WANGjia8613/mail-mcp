@@ -62,9 +62,20 @@ class GraphProvider(BaseProvider):
         self.cfg = cfg
         self.settings = settings
         self.tokens = tokens or get_token_manager(settings)
+        self._client: httpx.Client | None = None
         self.name = "outlook"
         self.display_name = cfg.display_name
         self.address = cfg.address
+
+    def _http_client(self) -> httpx.Client:
+        if self._client is None:
+            self._client = httpx.Client(timeout=30.0)
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def _request(
         self,
@@ -78,8 +89,7 @@ class GraphProvider(BaseProvider):
         url = path if path.startswith("http") else f"{GRAPH_ROOT}/{path.lstrip('/')}"
         headers = {"Authorization": f"Bearer {self.tokens.get_token()}"}
         try:
-            with httpx.Client(timeout=30.0) as client:
-                resp = client.request(method, url, headers=headers, params=params, json=payload)
+            resp = self._http_client().request(method, url, headers=headers, params=params, json=payload)
         except TokenError:
             raise
         except httpx.HTTPError as exc:
