@@ -441,16 +441,25 @@ function fitHtmlFrame(f){
   // 邮件自带的 <style> 里也可能写死超大字号（营销模板常见 40~56px），只靠 CSS 选择器压不住，
   // 这里直接改 CSSOM。
   try {
+    const CLAMP = (rule, depth) => {
+      if (!rule || depth > 6) return;
+      try {
+        const st = rule.style;
+        if (st && st.fontSize) {
+          const fs = parseFloat(st.fontSize);
+          if (fs > 26) st.fontSize = '22px';
+        }
+      } catch(e){}
+      // @media / @supports / @layer 里的规则要递归进去，否则营销模板的响应式字号压不住
+      let inner = null;
+      try { inner = rule.cssRules; } catch(e) { inner = null; }
+      if (inner) for (const r of inner) CLAMP(r, depth + 1);
+    };
     for (const sheet of doc.styleSheets) {
       let rules = null;
       try { rules = sheet.cssRules; } catch(e) { continue; }
       if (!rules) continue;
-      for (const rule of rules) {
-        if (rule.style && rule.style.fontSize) {
-          const fs = parseFloat(rule.style.fontSize);
-          if (fs > 26) rule.style.fontSize = '22px';
-        }
-      }
+      for (const rule of rules) CLAMP(rule, 0);
     }
   } catch(e){}
   // 超大内联字号（营销邮件常见 36~48px）在窄屏会一个字一行，这里收敛一下
@@ -459,10 +468,29 @@ function fitHtmlFrame(f){
     let fixed = false;
     big.forEach(el => {
       if (el.dataset.fsFixed) return;
-      const fs = parseFloat(getComputedStyle(el).fontSize) || 0;
-      if (fs > 26) { el.style.setProperty('font-size', '22px', 'important'); el.dataset.fsFixed = '1'; fixed = true; }
+      const cs = getComputedStyle(el);
+      const fs = parseFloat(cs.fontSize) || 0;
+      if (fs > 26) {
+        el.style.setProperty('font-size', '22px', 'important');
+        // 行高常常是写死的像素值（如 48px 字号配 58px 行高），字号压下去后行高不压会撑出大段空白
+        const lh = parseFloat(cs.lineHeight) || 0;
+        if (!lh || lh > 30) el.style.setProperty('line-height', '1.4', 'important');
+        el.dataset.fsFixed = '1';
+        fixed = true;
+      }
     });
     if (fixed) { /* 字号变了，重新量高 */ }
+  } catch(e){}
+  // 行高也常被写死成像素（48px 字号配 58px 行高），字号被压小后行高不压会留下大段空白
+  try {
+    de.querySelectorAll('[style*="line-height"]').forEach(el => {
+      if (el.dataset.lhFixed) return;
+      const cs = getComputedStyle(el);
+      const lh = parseFloat(cs.lineHeight) || 0;
+      const fs = parseFloat(cs.fontSize) || 0;
+      if (lh > Math.max(30, fs * 2)) { el.style.setProperty('line-height', '1.4', 'important'); }
+      el.dataset.lhFixed = '1';
+    });
   } catch(e){}
   const h = Math.ceil(body.getBoundingClientRect().height || body.scrollHeight || 0);
   f.style.height = Math.max(200, Math.min(h + 6, 6000)) + 'px';
