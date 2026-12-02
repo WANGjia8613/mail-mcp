@@ -48,7 +48,25 @@ function emptyDetailHtml(){
     <p>邮件主题、发件人、正文和附件会显示在这里。当前缓存为空时，可以先同步邮箱账号。</p>
   </div></div>`;
 }
-function resetDetail(){ selected = ''; $('#detail').innerHTML = emptyDetailHtml(); }
+function resetDetail(){
+  selected = '';
+  $('#detail').innerHTML = emptyDetailHtml();
+  const c = $('#btnDetailClose');
+  if (c) c.hidden = true;
+  /* 详情关了，列表里那行的蓝色高亮也得一起取消，否则看起来还像选中状态 */
+  document.querySelectorAll('.mailitem').forEach(el => el.classList.remove('sel'));
+  if (typeof updateSelCount === 'function') updateSelCount();
+}
+/* 详情卡右上角的「✕ 关闭」 */
+if ($('#btnDetailClose')) $('#btnDetailClose').onclick = () => { resetDetail(); };
+/* Esc 也能关详情（在输入框里打字时不拦） */
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' && e.keyCode !== 27) return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+  if (document.body.classList.contains('nav-open')) return;
+  if (selected) resetDetail();
+});
 const savedFilters = (() => { try { return JSON.parse(localStorage.getItem('mail-mcp-filters') || '{}'); } catch(e){ return {}; } })();
 let filtersRestored = false;
 function saveFilters(){
@@ -351,8 +369,10 @@ function updateSelCount(){
 $('#btnBatchClear').onclick = () => {
   picked = new Set();
   document.querySelectorAll('.pick').forEach(b => { b.checked = false; });
-  document.querySelectorAll('.mailitem').forEach(el => el.classList.toggle('sel', el.dataset.id === selected));
   $('#selAll').checked = false;
+  /* 「取消」= 全部清掉：勾选取消，正在看的那封详情也关掉（用户预期） */
+  resetDetail();
+  document.querySelectorAll('.mailitem').forEach(el => el.classList.toggle('sel', el.dataset.id === selected));
   updateSelCount();
 };
 
@@ -581,6 +601,8 @@ function mountHtmlBody(container, html, opts){
 
 async function openMail(id){
   selected = id;
+  const dc = $('#btnDetailClose');
+  if (dc) dc.hidden = false;
   document.querySelectorAll('.mailitem').forEach(el => el.classList.toggle('sel', el.dataset.id === id));
   updateSelCount();
   try {
