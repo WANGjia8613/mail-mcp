@@ -94,6 +94,13 @@ class Database:
                     updated_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_triage_mail ON triage(mail_id);
+                CREATE TABLE IF NOT EXISTS todo_state (
+                    mail_id TEXT NOT NULL,
+                    idx INTEGER NOT NULL,
+                    done INTEGER DEFAULT 0,
+                    updated_at TEXT,
+                    PRIMARY KEY (mail_id, idx)
+                );
                 CREATE TABLE IF NOT EXISTS audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts TEXT,
@@ -426,16 +433,47 @@ class Database:
             by_category: dict[str, list[dict[str, Any]]] = {}
             for item in items:
                 by_category.setdefault(item.get("category") or "其他", []).append(item)
+            states = self.todo_states()
             return {
                 "total": len(items),
                 "categories": by_category,
                 "pending_actions": [
-                    {"mail_id": i["mail_id"], "subject": i.get("subject"), "action": a}
+                    {
+                        "mail_id": i["mail_id"],
+                        "idx": idx,
+                        "subject": i.get("subject"),
+                        "action": a,
+                        "category": i.get("category"),
+                        "priority": i.get("priority"),
+                        "date": i.get("date"),
+                        "done": states.get((i["mail_id"], idx), False),
+                    }
                     for i in items
-                    for a in (i.get("action_items") or [])
+                    for idx, a in enumerate(i.get("action_items") or [])
                 ],
                 "needs_reply": [i for i in items if i["needs_reply"]],
             }
+
+    def set_todo_done(self, mail_id: str, idx: int, done: bool) -> dict[str, Any]:
+        """待办勾选状态按 (mail_id, idx) 存在服务端，手机和电脑看到的是同一份。"""
+        with self.session() as conn:
+            conn.execute(
+                """INSERT INTO todo_state(mail_id, idx, done, updated_at) VALUES (?,?,?,?)
+                   ON CONFLICT(mail_id, idx) DO UPDATE SET
+                     done=excluded.done, updated_at=excluded.updated_at""",
+                (str(mail_id), int(idx), int(bool(done)), _now()),
+            )
+        return {"mail_id": str(mail_id), "idx": int(idx), "done": bool(done)}
+
+    def todo_states(self) -> dict[tuple[str, int], bool]:
+        try:
+            with self.read_session() as conn:
+                rows = conn.execute(
+                    "SELECT mail_id, idx, done FROM todo_state"
+                ).fetchall()
+        except Exception:
+            return {}
+        return {(r["mail_id"], int(r["idx"])): bool(r["done"]) for r in rows}
 
     def untriaged(self, limit: int = 30, account: str = "") -> list[dict[str, Any]]:
         with self.read_session() as conn:

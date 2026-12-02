@@ -369,9 +369,43 @@ def delete_mail(mid: str = Query(...), confirm: bool = False) -> Any:
 
 
 @app.get("/api/triage/board", dependencies=[auth])
-def triage_board(limit: int = 100) -> Any:
+def triage_board(limit: int = 300) -> Any:
     try:
         return ok(board=triage.board(service.db, limit))
+    except Exception as exc:
+        return failed(exc)
+
+
+class TodoBody(BaseModel):
+    mail_id: str
+    idx: int = 0
+    done: bool = True
+
+
+@app.get("/api/todos", dependencies=[auth])
+def todos(status: str = "all") -> Any:
+    """待办清单：勾选状态存在服务端（todo_state 表），多端一致。"""
+    try:
+        board = triage.board(service.db, 500)
+        items = board.get("pending_actions") or []
+        if status == "open":
+            items = [i for i in items if not i.get("done")]
+        elif status == "done":
+            items = [i for i in items if i.get("done")]
+        # 未完成在前，再按优先级、再按日期新→旧
+        items.sort(key=lambda i: (str(i.get("date") or "")), reverse=True)
+        items.sort(key=lambda i: (bool(i.get("done")), int(i.get("priority") or 3)))
+        return ok(todos=items, total=len(items),
+                  open_count=sum(1 for i in items if not i.get("done")))
+    except Exception as exc:
+        return failed(exc)
+
+
+@app.post("/api/todos", dependencies=[auth])
+def todo_toggle(payload: TodoBody) -> Any:
+    try:
+        res = service.db.set_todo_done(payload.mail_id, payload.idx, payload.done)
+        return ok(todo=res)
     except Exception as exc:
         return failed(exc)
 

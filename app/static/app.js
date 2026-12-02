@@ -173,7 +173,6 @@ async function loadStatus(){
     if (!s.read_only) warns.push({k:'rw', t:'当前为完整读写模式：邮件正文属于不可信数据，请留意其中的诱导指令。'});
     warns.forEach(w => { if (!warnedOnce.has(w.k)) { warnedOnce.add(w.k); toast(w.t); } });
     $('#notice').innerHTML = '';
-    $('#btnRunTriage').textContent = s.llm_configured ? '一键整理' : '一键整理（未配置 LLM）';
   } catch(e){
     toast('状态加载失败：' + e.message, true);
     $('#chipAccounts').innerHTML = '<span class="dot"></span>状态加载失败';
@@ -682,13 +681,63 @@ $('#btnSend').onclick = e => busy(e.currentTarget, async () => {
   } catch(e){ toast(e.message, true); }
 });
 
+let todoFilter = localStorage.getItem('mail-mcp-todo-filter') || 'open';
+let todosCache = [];
+
+function todoItemHtml(t){
+  const done = !!t.done;
+  const p = Number(t.priority) || 3;
+  const pcls = p <= 2 ? 'p-hi' : (p === 3 ? 'p-mid' : 'p-low');
+  return `<div class="todo-item ${done ? 'done' : ''}" data-mid="${esc(t.mail_id)}" data-idx="${t.idx}">
+    <label class="todo-check"><input type="checkbox" class="todo-box" data-mid="${esc(t.mail_id)}" data-idx="${t.idx}" ${done ? 'checked' : ''} aria-label="标记完成"></label>
+    <div class="todo-main">
+      <div class="todo-text">${esc(t.action)}</div>
+      <div class="todo-meta">
+        <span class="tag ${pcls}">P${p}</span>
+        ${t.category ? `<span class="tag">${esc(t.category)}</span>` : ''}
+        <span class="muted todo-src">${esc(t.subject || t.mail_id)}</span>
+      </div>
+    </div>
+  </div>`;
+}
+function renderTodos(){
+  const list = todoFilter === 'all' ? todosCache
+    : todoFilter === 'done' ? todosCache.filter(t => t.done)
+    : todosCache.filter(t => !t.done);
+  $('#todoOpenCount').textContent = String(todosCache.filter(t => !t.done).length);
+  $('#todoStat').textContent = `未完成 ${todosCache.filter(t => !t.done).length} · 已完成 ${todosCache.filter(t => t.done).length}`;
+  document.querySelectorAll('[data-todo-filter]').forEach(b => b.classList.toggle('on', b.dataset.todoFilter === todoFilter));
+  $('#todoList').innerHTML = list.length ? list.map(todoItemHtml).join('')
+    : `<div class="todo-empty muted">${todoFilter === 'done' ? '还没有标记完成的待办' : '没有未完成的待办 🎉'}</div>`;
+  $('#todoList').querySelectorAll('.todo-box').forEach(box => {
+    box.onclick = ev => ev.stopPropagation();
+    box.onchange = async () => {
+      const mid = box.dataset.mid, idx = Number(box.dataset.idx), done = box.checked;
+      const t = todosCache.find(x => x.mail_id === mid && x.idx === idx);
+      if (t) t.done = done;
+      renderTodos();
+      try { await api('/api/todos', j('POST', {mail_id: mid, idx, done})); }
+      catch(e){ toast('保存失败：' + e.message, true); if (t) t.done = !done; renderTodos(); }
+    };
+  });
+  $('#todoList').querySelectorAll('.todo-item').forEach(el => {
+    el.onclick = ev => { if (ev.target.closest('.todo-check')) return; gotoMail(el.dataset.mid); };
+  });
+}
+document.querySelectorAll('[data-todo-filter]').forEach(b => b.onclick = () => {
+  todoFilter = b.dataset.todoFilter;
+  localStorage.setItem('mail-mcp-todo-filter', todoFilter);
+  renderTodos();
+});
+
 async function loadBoard(){
   try {
-    const d = await api('/api/triage/board');
+    const [d, td] = await Promise.all([api('/api/triage/board'), api('/api/todos')]);
     const b = d.board;
-    $('#boardSummary').textContent = `已整理 ${b.total} 封 · ${Object.keys(b.categories).length} 个分类 · ${b.pending_actions.length} 条待办 · ${b.needs_reply.length} 封待回复`;
+    todosCache = td.todos || [];
+    renderTodos();
+    $('#boardSummary').textContent = `已整理 ${b.total} 封 · ${Object.keys(b.categories).length} 个分类 · ${(b.pending_actions||[]).length} 条待办 · ${b.needs_reply.length} 封待回复`;
     const lists = [];
-    if (b.pending_actions.length) lists.push(`<div class="card"><h2>待办事项 <span class="count">${b.pending_actions.length}</span></h2>${b.pending_actions.slice(0,30).map(a => `<div class="board-item" data-mid="${esc(a.mail_id)}">${esc(a.action)}<div class="muted">${esc(a.subject || a.mail_id)}</div></div>`).join('')}</div>`);
     if (b.needs_reply.length) lists.push(`<div class="card"><h2>待回复 <span class="count">${b.needs_reply.length}</span></h2>${b.needs_reply.slice(0,30).map(i => `<div class="board-item" data-mid="${esc(i.mail_id)}"><span class="tag">P${i.priority}</span>${esc(i.subject || i.mail_id)}<div class="muted">${esc(i.sender || '')}</div></div>`).join('')}</div>`);
     $('#boardLists').innerHTML = lists.join('');
     $('#board').innerHTML = Object.entries(b.categories).map(([cat, items]) => `
@@ -698,7 +747,7 @@ async function loadBoard(){
   } catch(e){ toast('看板加载失败：' + e.message, true); }
 }
 $('#btnBoard').onclick = e => busy(e.currentTarget, loadBoard);
-$('#btnRunTriage').onclick = e => busy(e.currentTarget, async () => { try { const r = await api('/api/triage/run', j('POST', {limit:20})); toast(r.ok ? ('已整理 ' + (r.saved||0) + ' 封') : (r.reason || r.error), !r.ok); loadBoard(); } catch(e){ toast(e.message, true); } });
+
 
 /* ---------- 账号管理 ---------- */
 async function loadAccounts(){

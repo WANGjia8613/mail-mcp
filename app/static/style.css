@@ -222,6 +222,25 @@ button:focus-visible,.mailitem:focus-visible,.thread-group:focus-visible{outline
 .list-note{margin:12px 18px}
 .att-flag{flex:0 0 auto;font-size:11px;line-height:1.4}
 .token-bad{border-color:var(--rose)!important;box-shadow:0 0 0 4px rgba(228,95,118,.14)!important}
+/* ---------- 待办清单（可勾选） ---------- */
+.todo-bar{display:flex;align-items:center;gap:8px;padding:12px 18px 4px;flex-wrap:wrap}
+.todo-bar .pill{padding:6px 12px;font-size:12.5px}
+.todo-bar .pill.on{border-color:var(--accent);color:var(--accent-deep);background:rgba(43,108,255,.10)}
+.todo-list{padding:8px 18px 4px;display:flex;flex-direction:column;gap:6px}
+.todo-item{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--bg-2);cursor:pointer;transition:border-color .16s,background .16s}
+.todo-item:hover{border-color:var(--line-strong);background:var(--panel-3)}
+.todo-check{display:grid;place-items:center;padding:4px;margin:-4px 0 0 -4px;cursor:pointer;flex:0 0 auto}
+.todo-check input[type=checkbox]{width:18px;height:18px}
+.todo-main{min-width:0;flex:1 1 auto}
+.todo-text{font-size:13px;color:var(--text);line-height:1.55;overflow-wrap:anywhere}
+.todo-item.done .todo-text{color:var(--text-3);text-decoration:line-through}
+.todo-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:5px}
+.todo-meta .tag{margin-right:0}
+.todo-src{font-size:11.5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag.p-hi{border-color:rgba(229,72,77,.35);color:var(--badge);background:rgba(229,72,77,.08)}
+.tag.p-mid{border-color:rgba(233,162,59,.35);color:var(--amber);background:rgba(233,162,59,.08)}
+.tag.p-low{color:var(--text-3)}
+.todo-empty{padding:18px 12px;text-align:center;font-size:12.5px}
 .board-item[data-mid]{cursor:pointer;border-radius:var(--r-sm)}
 .board-item[data-mid]:hover{background:var(--panel-2)}
 .file-chip{display:inline-flex;align-items:center;gap:6px}
