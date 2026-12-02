@@ -455,7 +455,33 @@ function fitHtmlFrame(f){
 function mountHtmlBody(container, html, opts){
   container.innerHTML = '<iframe class="html-body" sandbox="allow-same-origin" title="HTML 正文"></iframe>';
   const f = container.querySelector('iframe');
-  f.addEventListener('load', () => { fitHtmlFrame(f); setTimeout(() => fitHtmlFrame(f), 120); });
+  // 图片是后加载的：用 ResizeObserver 盯住 iframe 内容高度，长一点就同步 iframe 高度，
+  // 否则会出现「iframe 停在 420px、内部自己滚」的尴尬状态。
+  const refit = (() => {
+    let queued = false;
+    return () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => { queued = false; fitHtmlFrame(f); });
+    };
+  })();
+  f.addEventListener('load', () => {
+    fitHtmlFrame(f);
+    setTimeout(refit, 120);
+    try {
+      const doc = f.contentDocument;
+      if (!doc) return;
+      if (window.ResizeObserver && doc.body) {
+        try { f.__ro && f.__ro.disconnect(); } catch(e){}
+        f.__ro = new ResizeObserver(refit);
+        f.__ro.observe(doc.body);
+      }
+      doc.querySelectorAll('img').forEach(img => {
+        img.addEventListener('load', refit);
+        img.addEventListener('error', refit);
+      });
+    } catch(e){}
+  });
   f.srcdoc = htmlDoc(html, opts);
   if (!window.__fitBound){
     window.__fitBound = true;
