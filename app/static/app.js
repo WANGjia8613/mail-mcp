@@ -705,6 +705,8 @@ async function loadAccounts(){
   try {
     const [a, s] = await Promise.all([api('/api/accounts'), api('/api/status')]);
     const counts = s.counts || {};
+    const ac = $('#acctCount');
+    if (ac) ac.textContent = String(a.accounts.length);
     $('#acctGrid').innerHTML = a.accounts.map(ac => {
       const c = counts[ac.name] || {total: 0, unread: 0};
       const kind = ac.name === 'outlook' ? 'Outlook · Microsoft Graph' : (ac.name === 'qq' ? 'QQ · IMAP + SMTP' : `${esc(ac.display_name || ac.name)} · IMAP + SMTP`);
@@ -713,7 +715,7 @@ async function loadAccounts(){
         <div class="kv"><span>标识</span><span>${esc(ac.name)}</span></div>
         <div class="kv"><span>协议</span><span>${kind}</span></div>
         <div class="kv"><span>缓存</span><span>${c.total} 封 / ${c.unread} 未读</span></div>
-        <div class="row" style="margin-top:12px"><button class="primary" data-test="${esc(ac.name)}">测试连接</button>${ac.name === 'outlook' ? '<button data-goto-admin>管理授权</button>' : ''}</div>
+        <div class="row" style="margin-top:12px"><button class="quiet" data-test="${esc(ac.name)}">测试连接</button>${ac.name === 'outlook' ? '<button data-goto-admin>管理授权</button>' : ''}</div>
         <div class="muted" data-test-result="${esc(ac.name)}"></div>
       </div>`;
     }).join('') || '<div class="notice">尚未配置任何账号。请在 .env 中设置 QQ_ADDRESS / QQ_AUTH_CODE 或 AZURE_CLIENT_ID 后重启服务。</div>';

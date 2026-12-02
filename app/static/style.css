@@ -197,8 +197,16 @@ pre.body{white-space:pre-wrap;word-break:break-word;margin:0;min-height:200px;ov
 .compose-grid{display:grid;grid-template-columns:minmax(380px,1fr) minmax(300px,.72fr);gap:16px;padding:18px;overflow:auto;min-height:100%}
 .admin-grid{display:grid;grid-template-columns:minmax(340px,1fr) minmax(360px,1fr);gap:16px;padding:18px;overflow:auto;min-height:100%}
 .compose-grid>.card,.admin-grid>.card{border:1px solid var(--line);border-radius:var(--r-lg);padding:18px}
-.acct-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;padding:18px}
+.view-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:18px 18px 0}
+.view-head-text{min-width:0}
+.view-head h2{display:flex;align-items:center;gap:8px;margin:0 0 4px;font-size:15px;font-weight:700;letter-spacing:-.01em}
+.view-head h2::before{content:none}
+.view-head p{margin:0;max-width:60ch}
+.view-head>button{flex:0 0 auto;align-self:center}
+.acct-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;padding:16px 18px 18px}
 .acct-grid .card{border:1px solid var(--line);border-radius:var(--r-lg);padding:18px}
+.acct-grid .card .row{flex-wrap:wrap;gap:8px}
+.acct-grid .card .row>button{flex:0 0 auto;padding:8px 12px;font-size:12.5px}
 .acct-head{display:flex;align-items:center;gap:10px;margin-bottom:12px}
 .acct-avatar{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;font-weight:700;flex:0 0 auto}
 .acct-head b{display:block;font-size:14px}
