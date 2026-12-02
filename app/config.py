@@ -6,7 +6,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-GRAPH_SCOPES = ["User.Read", "Mail.ReadWrite", "Mail.Send", "offline_access"]
+# offline_access 是 MSAL 保留字，不能放进 scopes（会抛 ValueError）；MSAL 会自动带上
+GRAPH_SCOPES = ["User.Read", "Mail.ReadWrite", "Mail.Send"]
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
