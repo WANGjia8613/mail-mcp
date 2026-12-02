@@ -116,7 +116,7 @@ label{color:var(--text-2)}
 .notice{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start;border:1px solid rgba(233,162,59,.30);background:rgba(233,162,59,.12);color:#8a5a16;border-radius:var(--r-md);padding:12px 14px;font-size:12.5px;margin-bottom:16px;overflow-wrap:anywhere}
 .notice>*{min-width:0}
 .notice.error{border-color:rgba(228,95,118,.30);color:#b83d55;background:rgba(228,95,118,.08)}
-.layout-mail{display:grid;grid-template-columns:minmax(300px,420px) minmax(0,1fr);gap:0;align-items:stretch;flex:1;min-height:0;height:100%;background:var(--bg-2)}
+.layout-mail{display:grid;grid-template-columns:clamp(320px,26vw,520px) minmax(0,1fr);gap:0;align-items:stretch;flex:1;min-height:0;height:100%;background:var(--bg-2)}
 .layout-mail>*,.compose-grid>*,.admin-grid>*,.acct-grid>*{min-width:0}
 .filter-rail{padding:18px;overflow:auto}
 .filter-rail h2{margin-bottom:12px}
@@ -177,10 +177,13 @@ label{color:var(--text-2)}
 .thread-group .muted{flex:0 0 auto}
 .thread-unread{width:7px;height:7px;border-radius:50%;background:var(--accent);flex:0 0 auto;box-shadow:0 0 6px var(--accent)}
 .detail-card{display:flex;flex-direction:column;min-height:0;background:var(--bg-2);overflow:auto;padding:18px}
-.detail-card>#detail{display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;flex:1 1 auto;min-height:0;width:100%;min-width:0}
+.detail-card>#detail{display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;flex:1 1 auto;min-height:0;width:100%;min-width:0;max-width:940px;margin:0 auto}
+.detail-card .row{flex-wrap:wrap}
+.detail-card .row>button{flex:0 0 auto}
 #detail>#bodyWrap{width:100%;min-width:0}
 .detail-head{display:grid;gap:10px;margin-bottom:14px;flex:0 0 auto}
-.kv{display:grid;grid-template-columns:82px 1fr;gap:10px;font-size:12.5px;overflow-wrap:anywhere;word-break:break-word}
+.kv{display:grid;grid-template-columns:76px minmax(0,1fr);gap:10px;font-size:12.5px;overflow-wrap:anywhere;word-break:break-word}
+.kv span{min-width:0}
 .kv span:first-child{color:var(--text-3)}
 pre.body{white-space:pre-wrap;word-break:break-word;margin:0;min-height:200px;overflow:auto;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r-md);padding:14px;font:13px/1.75 inherit;color:var(--text)}
 .body-toggle{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
