@@ -378,10 +378,94 @@ async function downloadAttachment(mid, name){
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }
 
-/* HTML 正文放进完全沙箱化的 iframe：禁脚本、禁表单、禁跳转；
-   CSP img-src 'self' data: 会拦下远程图片（防跟踪像素）。 */
-function htmlDoc(html){
-  return '<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font:14px/1.75 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#18252d;margin:10px;word-break:break-word;overflow-x:auto}*{max-width:100%!important;box-sizing:border-box}img{max-width:100%!important;height:auto!important}a{color:#2b6cff}table{max-width:100%!important;border-collapse:collapse}h1{font-size:20px!important}h2{font-size:17px!important}h3{font-size:15px!important}h4,h5,h6{font-size:14px!important}blockquote{margin:8px 0;padding-left:10px;border-left:3px solid #dfe5ec;color:#5b6b76}</style></head><body>' + html + '</body></html>';
+/* HTML 正文放进沙箱 iframe：禁脚本、禁表单（CSP form-action 'self'），
+   远程图片被 CSP img-src 'self' data: 拦掉（防跟踪像素）。
+   sandbox 只开 allow-same-origin：父页面要读 contentDocument 来量高/缩放宽邮件，
+   但不给 allow-scripts，邮件里的脚本依然不会执行。 */
+const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+/* 默认不加载远程图片：把 src/srcset 摘掉换成透明占位（只加 visibility:hidden 是没用的，
+   浏览器照样会把图片拉下来，跟踪像素就失效了）；内联 style 里的 background url 也一并去掉 */
+function stripRemoteImages(html){
+  return html
+    .replace(/<img\b[^>]*>/gi, (tag) => {
+      let out = tag
+        .replace(/\ssrcset\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, ' data-orig-srcset=$1')
+        .replace(/\ssrc\s*=\s*("[^"]*"|'[^']*'|[^\s>/]+)/gi, ' data-orig-src=$1');
+      if (!/\ssrc\s*=/i.test(out)) out = out.replace(/^<img\b/i, '<img src="' + BLANK_IMG + '"');
+      return out;
+    })
+    .replace(/url\(\s*['"]?https?:\/\/[^)]+\)/gi, 'none');
+}
+
+function htmlDoc(html, opts){
+  const showImages = !!(opts && opts.showImages);
+  const body = showImages ? html : stripRemoteImages(html);
+  const css = `
+    html{-webkit-text-size-adjust:100%;overflow-x:hidden;background:#fff}
+    body{font:14px/1.75 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+      color:#18252d;margin:0;padding:12px 14px;background:#fff;
+      word-break:break-word;overflow-wrap:anywhere;overflow-x:hidden;
+      width:auto!important;min-width:0!important;max-width:100%!important}
+    img,video,canvas{max-width:100%!important;height:auto!important}
+    table{width:auto!important;max-width:100%!important;height:auto!important;border-collapse:collapse}
+    td,th{max-width:100%!important;word-break:break-word}
+    div,p,span,li,td,th,h1,h2,h3,h4,h5,h6,blockquote{overflow-wrap:anywhere;max-width:100%!important}
+    pre{white-space:pre-wrap;word-break:break-word}
+    a{color:#2b6cff}
+    h1{font-size:20px!important}h2{font-size:17px!important}h3{font-size:15px!important}
+    h4,h5,h6{font-size:14px!important}
+    blockquote{margin:8px 0;padding-left:10px;border-left:3px solid #dfe5ec;color:#5b6b76}
+    ${showImages ? '' : 'img{visibility:hidden!important}'}
+  `;
+  return '<!DOCTYPE html><html><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<style>' + css + '</style></head><body>' + body + '</body></html>';
+}
+
+/* 像 QQ 邮箱那样「按屏幕适配」：
+   1) CSS 已经尽量让表格/图片自动收缩；
+   2) 仍有写死宽度的邮件（老式 600px 营销邮件）就整体缩放到可用宽度；
+   3) iframe 高度跟着内容长，不在里面出滚动条。 */
+function fitHtmlFrame(f){
+  if (!f) return;
+  let doc = null;
+  try { doc = f.contentDocument; } catch(e){ return; }
+  if (!doc || !doc.documentElement || !doc.body) return;
+  const de = doc.documentElement, body = doc.body;
+  de.style.zoom = '';                                  // 先复位再量
+  const avail = Math.max(80, f.clientWidth - 2);
+  const wide = Math.max(de.scrollWidth || 0, body.scrollWidth || 0);
+  let scale = 1;
+  if (wide > avail + 2) scale = Math.max(0.4, avail / wide);
+  if (scale < 1) de.style.zoom = String(Number(scale.toFixed(3)));
+  // 超大内联字号（营销邮件常见 36~48px）在窄屏会一个字一行，这里收敛一下
+  try {
+    const big = de.querySelectorAll('[style*="font-size"]');
+    let fixed = false;
+    big.forEach(el => {
+      if (el.dataset.fsFixed) return;
+      const fs = parseFloat(getComputedStyle(el).fontSize) || 0;
+      if (fs > 26) { el.style.setProperty('font-size', '22px', 'important'); el.dataset.fsFixed = '1'; fixed = true; }
+    });
+    if (fixed) { /* 字号变了，重新量高 */ }
+  } catch(e){}
+  const h = Math.ceil(body.getBoundingClientRect().height || body.scrollHeight || 0);
+  f.style.height = Math.max(200, Math.min(h + 6, 6000)) + 'px';
+}
+function mountHtmlBody(container, html, opts){
+  container.innerHTML = '<iframe class="html-body" sandbox="allow-same-origin" title="HTML 正文"></iframe>';
+  const f = container.querySelector('iframe');
+  f.addEventListener('load', () => { fitHtmlFrame(f); setTimeout(() => fitHtmlFrame(f), 120); });
+  f.srcdoc = htmlDoc(html, opts);
+  if (!window.__fitBound){
+    window.__fitBound = true;
+    let t = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(t);
+      t = setTimeout(() => document.querySelectorAll('iframe.html-body').forEach(fitHtmlFrame), 150);
+    });
+  }
+  return f;
 }
 
 async function openMail(id){
@@ -394,7 +478,7 @@ async function openMail(id){
     const hasHtml = !!(m.body_html && m.body_html.trim());
     const plainBody = `<pre class="body">${esc(m.body_text || m.snippet || '(无正文)')}</pre>`;
     const bodyBlock = hasHtml
-      ? `<div class="body-toggle"><button class="pill" id="btnBodyMode">切换纯文本</button><span class="muted">HTML 在沙箱中渲染：不执行脚本、不加载远程图片</span></div><div id="bodyWrap"></div>`
+      ? `<div class="body-toggle"><button class="pill" id="btnBodyMode">切换纯文本</button><button class="pill" id="btnShowImg" hidden>显示图片</button><span class="muted">沙箱渲染：不执行脚本；远程图片默认不加载（防跟踪像素）</span></div><div id="bodyWrap"></div>`
       : plainBody;
     $('#detail').innerHTML = `
       <div class="detail-head">
@@ -418,13 +502,16 @@ async function openMail(id){
       </div>`;
     if (hasHtml) {
       let htmlMode = true;
+      let showImages = false;
       const renderBody = () => {
-        $('#bodyWrap').innerHTML = htmlMode
-          ? `<iframe class="html-body" sandbox="" title="HTML 正文" srcdoc="${esc(htmlDoc(m.body_html))}"></iframe>`
-          : plainBody;
+        if (htmlMode) { mountHtmlBody($('#bodyWrap'), m.body_html, {showImages}); }
+        else { $('#bodyWrap').innerHTML = plainBody; }
         $('#btnBodyMode').textContent = htmlMode ? '切换纯文本' : '切换 HTML';
+        const si = $('#btnShowImg');
+        if (si) { si.hidden = !htmlMode; si.textContent = showImages ? '隐藏图片' : '显示图片'; }
       };
       $('#btnBodyMode').onclick = () => { htmlMode = !htmlMode; renderBody(); };
+      $('#btnShowImg').onclick = () => { showImages = !showImages; renderBody(); if (showImages) toast('已加载远程图片，发件人可得知你打开过这封邮件'); };
       renderBody();
     }
     if (window.matchMedia('(max-width:1120px)').matches) $('.detail-card').scrollIntoView({behavior:'smooth', block:'start'});
