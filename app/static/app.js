@@ -59,12 +59,23 @@ function gotoMail(id){
   openMail(id);
 }
 
-function toast(msg, err = false){
+function toast(msg, err = false, ms = 3000){
   const el = document.createElement('div');
   el.className = 'toast' + (err ? ' err' : '');
   el.textContent = msg;
   $('#toast').appendChild(el);
-  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 240); }, 3000);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 240); }, ms);
+}
+/* 页面级说明改成右下角横幅：同一个会话每个视图只提示一次 */
+const viewTips = {
+  triage: 'AI 整理默认由 OpenClaw 的模型完成：ai_triage_prepare 取待整理邮件，按 instruction 生成 JSON，再用 ai_triage_apply 回写。「一键整理」需要服务端配置 LLM_*。',
+  accounts: 'QQ / Outlook 走服务端 .env；其他 IMAP/SMTP 邮箱点「添加邮箱账号」即可，授权码只写 accounts.env（0600），不入库、不回显。Outlook 授权在「连接审计」页。',
+};
+function tipOnce(view){
+  const msg = viewTips[view];
+  if (!msg || warnedOnce.has('tip-' + view)) return;
+  warnedOnce.add('tip-' + view);
+  toast(msg, false, 6000);
 }
 
 /* ---------- 访问令牌：登录弹层（顶栏不再放输入框） ---------- */
@@ -120,9 +131,9 @@ document.querySelectorAll('nav button, .nav button').forEach(b => b.onclick = ()
   b.classList.add('on'); b.setAttribute('aria-current', 'page'); $('#view-' + b.dataset.view).classList.add('on');
   const meta = pageMeta[b.dataset.view] || ['', ''];
   $('#pageHeading').textContent = meta[0]; $('#pageHint').textContent = meta[1];
-  if (b.dataset.view === 'triage') loadBoard();
+  if (b.dataset.view === 'triage') { loadBoard(); tipOnce('triage'); }
   if (b.dataset.view === 'admin') { loadAuth(); loadAudit(); }
-  if (b.dataset.view === 'accounts') loadAccounts();
+  if (b.dataset.view === 'accounts') { loadAccounts(); tipOnce('accounts'); }
 });
 
 async function loadStatus(){
