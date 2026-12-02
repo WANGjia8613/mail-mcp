@@ -95,6 +95,10 @@ class Database:
                 );
                 """
             )
+            # 旧库迁移：补 HTML 正文列（幂等，重启安全）
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(mails)")}
+            if "body_html" not in cols:
+                conn.execute("ALTER TABLE mails ADD COLUMN body_html TEXT")
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row, full: bool = False) -> dict[str, Any]:
@@ -104,6 +108,7 @@ class Database:
         d["deleted"] = bool(d.get("deleted"))
         if not full:
             d.pop("body_text", None)
+            d.pop("body_html", None)
             d.pop("raw_ref", None)
         return d
 
@@ -115,18 +120,19 @@ class Database:
                 conn.execute(
                     """INSERT INTO mails
                        (id, account, folder, subject, sender, recipients, date, snippet,
-                        body_text, is_read, has_attachments, raw_ref, thread_id, deleted, synced_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)
+                        body_text, body_html, is_read, has_attachments, raw_ref, thread_id, deleted, synced_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)
                        ON CONFLICT(id) DO UPDATE SET
                          subject=excluded.subject, sender=excluded.sender,
                          recipients=excluded.recipients, date=excluded.date,
                          snippet=excluded.snippet, body_text=excluded.body_text,
+                         body_html=excluded.body_html,
                          is_read=excluded.is_read, has_attachments=excluded.has_attachments,
                          synced_at=excluded.synced_at, deleted=0""",
                     (
                         mail.id, mail.account, mail.folder, mail.subject, mail.sender,
                         json.dumps(mail.recipients, ensure_ascii=False), mail.date, mail.snippet,
-                        mail.body_text, int(mail.is_read), int(mail.has_attachments),
+                        mail.body_text, mail.body_html, int(mail.is_read), int(mail.has_attachments),
                         mail.raw_ref, mail.thread_id, _now(),
                     ),
                 )

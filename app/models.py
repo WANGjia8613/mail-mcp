@@ -33,6 +33,7 @@ class Mail:
     date: str = ""
     snippet: str = ""
     body_text: str = ""
+    body_html: str = ""
     is_read: bool = False
     has_attachments: bool = False
     raw_ref: str = ""
@@ -45,6 +46,7 @@ class Mail:
         d["recipients"] = list(self.recipients)
         if not full:
             d.pop("body_text", None)
+            d.pop("body_html", None)
             d.pop("raw_ref", None)
         return d
 

@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from . import triage
@@ -352,3 +353,8 @@ def outlook_auth_logout() -> Any:
 @app.get("/api/audit", dependencies=[auth])
 def audit(limit: int = 50) -> dict[str, Any]:
     return ok(entries=service.audit_log(limit))
+
+
+# 静态资源（拆分后的 style.css / app.js 等）。挂在最后，API 路由优先匹配；
+# CSP default-src 'self' 天然放行同源文件。
+app.mount("/", StaticFiles(directory=INDEX.parent, html=True), name="static")

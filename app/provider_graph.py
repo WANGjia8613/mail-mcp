@@ -114,7 +114,9 @@ class GraphProvider(BaseProvider):
 
     def _to_mail(self, item: dict[str, Any], folder: str) -> Mail:
         body = item.get("body") or {}
-        text = _text(body.get("content", ""), str(body.get("contentType", "")).lower() == "html")
+        is_html = str(body.get("contentType", "")).lower() == "html"
+        raw_content = body.get("content", "")
+        text = _text(raw_content, is_html)
         if not text:
             text = item.get("bodyPreview") or ""
         return Mail(
@@ -127,6 +129,7 @@ class GraphProvider(BaseProvider):
             date=item.get("receivedDateTime") or "",
             snippet=text[:250],
             body_text=text,
+            body_html=raw_content if is_html else "",
             is_read=bool(item.get("isRead")),
             has_attachments=bool(item.get("hasAttachments")),
             raw_ref=str(item.get("id", "")),

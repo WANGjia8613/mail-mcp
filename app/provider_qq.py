@@ -42,7 +42,8 @@ def _clean(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _body(msg) -> str:
+def _body_parts(msg) -> tuple[str, str]:
+    """返回 (纯文本正文, 原始 HTML 正文)。HTML 仅供前端沙箱渲染，不做执行。"""
     plain, rich = "", ""
     for part in msg.walk():
         if part.is_multipart():
@@ -65,10 +66,12 @@ def _body(msg) -> str:
         else:
             rich += chunk + "\n"
     if plain.strip():
-        return _clean(plain)
-    if rich.strip():
-        return _clean(BeautifulSoup(rich, "html.parser").get_text("\n"))
-    return ""
+        text = _clean(plain)
+    elif rich.strip():
+        text = _clean(BeautifulSoup(rich, "html.parser").get_text("\n"))
+    else:
+        text = ""
+    return text, rich.strip()
 
 
 def _attachments_of(msg, mail_id: str) -> list[AttachmentMeta]:
@@ -150,7 +153,7 @@ class QQProvider(BaseProvider):
 
     def _to_mail(self, uid: str, raw: bytes, seen: bool, folder: str) -> Mail:
         msg = message_from_bytes(raw)
-        text = _body(msg)
+        text, html = _body_parts(msg)
         recipients = parse_addresses(msg.get("To"), msg.get("Cc"))
         return Mail(
             id=make_mail_id(self.name, folder, uid),
@@ -162,6 +165,7 @@ class QQProvider(BaseProvider):
             date=_iso(msg.get("Date")),
             snippet=text[:250],
             body_text=text,
+            body_html=html,
             is_read=seen,
             has_attachments=bool(_attachments_of(msg, "")),
             raw_ref=uid,
