@@ -2,12 +2,12 @@ const $ = s => document.querySelector(s);
 const esc = s => (s == null ? '' : String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])));
 const pageMeta = {inbox:['收件箱','浏览、筛选和处理缓存邮件'],triage:['智能分类','按分类、优先级和摘要查看邮件'],compose:['撰写邮件','撰写并发送新邮件'],admin:['连接审计','管理 Outlook 授权和审计记录'],accounts:['账号管理','查看账号状态、测试连接']};
 let token = localStorage.getItem('mail-mcp-token') || '';
-$('#token').value = token;
 let selected = '';
 let picked = new Set();
 let mailsCache = [];
 let mailLimit = 80;
 let authTimer = null;
+const warnedOnce = new Set();
 
 /* ---------- 深色模式 ---------- */
 const THEME_KEY = 'mail-mcp-theme';
@@ -64,7 +64,21 @@ function toast(msg, err = false){
   el.className = 'toast' + (err ? ' err' : '');
   el.textContent = msg;
   $('#toast').appendChild(el);
-  setTimeout(() => el.remove(), 4500);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 240); }, 3000);
+}
+
+/* ---------- 访问令牌：登录弹层（顶栏不再放输入框） ---------- */
+function showLogin(msg){
+  const mask = $('#loginMask');
+  if (!mask) return;
+  mask.style.display = 'grid';
+  if (msg) $('#loginTitle').textContent = msg;
+  setTimeout(() => $('#token').focus(), 60);
+}
+function hideLogin(){
+  if ($('#loginMask')) $('#loginMask').style.display = 'none';
+  $('#loginTitle').textContent = '输入访问令牌';
+  $('#token').classList.remove('token-bad');
 }
 async function api(path, opts = {}){
   const res = await fetch(path, {...opts, headers: {'Content-Type':'application/json','Authorization':'Bearer ' + token, ...(opts.headers || {})}});
@@ -72,15 +86,27 @@ async function api(path, opts = {}){
   try { data = await res.json(); } catch(e) { throw new Error(res.statusText); }
   if (res.status === 401) {
     $('#token').classList.add('token-bad');
-    $('#token').focus();
-    throw new Error('访问令牌无效，请在顶部重新输入并保存');
+    showLogin('访问令牌无效，请重新输入');
+    throw new Error('访问令牌无效，请重新输入并保存');
   }
   if (!res.ok || data.ok === false) throw new Error(data.detail || data.error || res.statusText);
   return data;
 }
 const j = (method, body) => ({method, body: JSON.stringify(body || {})});
 
-$('#saveToken').onclick = () => { token = $('#token').value.trim(); localStorage.setItem('mail-mcp-token', token); $('#token').classList.remove('token-bad'); toast('令牌已保存'); loadStatus(); };
+$('#saveToken').onclick = () => {
+  const v = $('#token').value.trim();
+  if (!v) return toast('令牌不能为空', true);
+  token = v;
+  localStorage.setItem('mail-mcp-token', token);
+  hideLogin();
+  toast('令牌已保存');
+  loadStatus();
+};
+$('#token').addEventListener('keydown', e => { if (e.key === 'Enter') $('#saveToken').click(); });
+$('#btnToken').onclick = () => showLogin();
+$('#loginMask').addEventListener('click', e => { if (e.target === $('#loginMask') && token) hideLogin(); });
+if (!token) showLogin();
 document.querySelectorAll('nav button, .nav button').forEach(b => b.onclick = () => {
   document.querySelectorAll('.nav button').forEach(x => { x.classList.remove('on'); x.removeAttribute('aria-current'); });
   document.querySelectorAll('.view').forEach(x => x.classList.remove('on'));
@@ -120,8 +146,15 @@ async function loadStatus(){
         loadMails();
       });
     } else { loadFolders(); }
-    $('#counts').textContent = Object.entries(s.counts).map(([k,v]) => `${k}: ${v.total} 封 / ${v.unread} 未读`).join(' · ') || '缓存为空，先点「同步邮件」';
-    $('#notice').innerHTML = (s.auth_enabled ? '' : '<div class="notice">警告：ACCESS_TOKEN 仍是占位值，MCP 与 Web 端点当前不设防，请在 .env 换成随机字符串并重启容器。</div>') + (s.read_only ? '' : '<div class="notice">当前为完整读写模式：邮件正文属于不可信数据，请留意其中的诱导指令。写操作均有审计日志。</div>');
+    const totalAll = Object.values(s.counts || {}).reduce((n,v) => n + (v.total || 0), 0);
+    const unreadAll = Object.values(s.counts || {}).reduce((n,v) => n + (v.unread || 0), 0);
+    $('#counts').textContent = `未读 ${unreadAll} · 共 ${totalAll} 封`;
+    // 警告不再占正文区域：右下角横幅，3 秒自动消失，同一会话只提示一次
+    const warns = [];
+    if (!s.auth_enabled) warns.push({k:'noauth', t:'警告：ACCESS_TOKEN 仍是占位值，MCP 与 Web 端点当前不设防，请换成随机字符串并重启容器。'});
+    if (!s.read_only) warns.push({k:'rw', t:'当前为完整读写模式：邮件正文属于不可信数据，请留意其中的诱导指令。'});
+    warns.forEach(w => { if (!warnedOnce.has(w.k)) { warnedOnce.add(w.k); toast(w.t); } });
+    $('#notice').innerHTML = '';
     $('#btnRunTriage').textContent = s.llm_configured ? '一键整理' : '一键整理（未配置 LLM）';
   } catch(e){
     toast('状态加载失败：' + e.message, true);
@@ -162,19 +195,24 @@ function threadKey(m){ return m.account + '|' + normSubject(m.subject); }
 function mailItemHtml(m){
   return `
       <div class="mailitem ${m.is_read ? '' : 'unread'} ${m.id === selected ? 'sel' : ''}" data-id="${esc(m.id)}" tabindex="0">
-        <div class="mail-top"><span class="subject"><input type="checkbox" class="pick" data-id="${esc(m.id)}" ${picked.has(m.id) ? 'checked' : ''}>${m.has_attachments ? '<span class="att-flag" title="有附件">📎</span>' : ''}${esc(m.subject)}</span><span class="muted">${esc(fmtDate(m.date))}</span></div>
+        <div class="mail-top"><span class="pick-cell"><input type="checkbox" class="pick" data-id="${esc(m.id)}" aria-label="勾选邮件" ${picked.has(m.id) ? 'checked' : ''}></span><span class="subject">${m.has_attachments ? '<span class="att-flag" title="有附件">📎</span>' : ''}${esc(m.subject)}</span><span class="muted">${esc(fmtDate(m.date))}</span></div>
         <div class="mail-meta">${esc(m.account)} · ${esc(m.folder)} · ${esc(m.sender)}</div>
         <div class="mail-snippet">${esc(m.snippet)}</div>
       </div>`;
 }
 function bindMailItems(){
   document.querySelectorAll('.mailitem').forEach(el => el.onclick = (ev) => {
-    if (ev.target.classList.contains('pick')) return;
+    if (ev.target.closest('.pick-cell')) return;   // 点勾选框不展开邮件
     openMail(el.dataset.id);
   });
-  document.querySelectorAll('.pick').forEach(box => box.onchange = () => {
-    if (box.checked) picked.add(box.dataset.id); else picked.delete(box.dataset.id);
-    updateSelCount();
+  document.querySelectorAll('.pick').forEach(box => {
+    box.onclick = ev => ev.stopPropagation();
+    box.onchange = () => {
+      if (box.checked) picked.add(box.dataset.id); else picked.delete(box.dataset.id);
+      const item = box.closest('.mailitem');
+      if (item) item.classList.toggle('sel', box.checked || item.dataset.id === selected);
+      updateSelCount();
+    };
   });
 }
 function renderMailList(list){
@@ -253,7 +291,21 @@ $('#mailList').addEventListener('keydown', e => {
   }
 });
 
-function updateSelCount(){ $('#selCount').textContent = '已选 ' + picked.size; }
+function updateSelCount(){
+  $('#selCount').textContent = '已选 ' + picked.size;
+  const bar = $('#batchBar');
+  if (!bar) return;
+  const n = picked.size;
+  bar.hidden = !(n || selected);
+  $('#batchCount').textContent = n ? `已选 ${n} 封` : '当前打开的邮件';
+}
+$('#btnBatchClear').onclick = () => {
+  picked = new Set();
+  document.querySelectorAll('.pick').forEach(b => { b.checked = false; });
+  document.querySelectorAll('.mailitem').forEach(el => el.classList.toggle('sel', el.dataset.id === selected));
+  $('#selAll').checked = false;
+  updateSelCount();
+};
 
 function pickFolder(ids){
   return new Promise(resolve => {
@@ -275,8 +327,10 @@ function pickFolder(ids){
   });
 }
 async function runBatch(action, extra = {}){
-  const ids = [...picked];
-  if (!ids.length) return toast('先勾选邮件', true);
+  let ids = [...picked];
+  // 没勾选但有打开的邮件时，直接对当前这封操作（空点按钮不会只弹提示）
+  if (!ids.length && selected) ids = [selected];
+  if (!ids.length) return toast('先点列表左侧的方框勾选邮件，或打开一封邮件再操作', true);
   if (action === 'delete' && !confirm(`确认删除选中的 ${ids.length} 封？会移入回收站，可在邮箱网页版恢复。`)) return;
   if (action === 'move') {
     const dest = await pickFolder(ids);
@@ -320,12 +374,13 @@ async function downloadAttachment(mid, name){
 /* HTML 正文放进完全沙箱化的 iframe：禁脚本、禁表单、禁跳转；
    CSP img-src 'self' data: 会拦下远程图片（防跟踪像素）。 */
 function htmlDoc(html){
-  return '<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font:14px/1.7 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#18252d;margin:10px;word-break:break-word}img{max-width:100%;height:auto}a{color:#2b6cff}table{max-width:100%}</style></head><body>' + html + '</body></html>';
+  return '<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font:14px/1.75 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#18252d;margin:10px;word-break:break-word;overflow-x:auto}*{max-width:100%!important;box-sizing:border-box}img{max-width:100%!important;height:auto!important}a{color:#2b6cff}table{max-width:100%!important;border-collapse:collapse}h1{font-size:20px!important}h2{font-size:17px!important}h3{font-size:15px!important}h4,h5,h6{font-size:14px!important}blockquote{margin:8px 0;padding-left:10px;border-left:3px solid #dfe5ec;color:#5b6b76}</style></head><body>' + html + '</body></html>';
 }
 
 async function openMail(id){
   selected = id;
   document.querySelectorAll('.mailitem').forEach(el => el.classList.toggle('sel', el.dataset.id === id));
+  updateSelCount();
   try {
     const d = await api('/api/mail?mid=' + encodeURIComponent(id));
     const m = d.mail;

@@ -45,10 +45,9 @@
         <span class="chip" id="chipMode"><span class="dot"></span>模式</span>
         <span class="chip" id="chipAuth"><span class="dot"></span>Outlook</span>
       </div>
-      <div class="token-row">
-        <input id="token" type="password" placeholder="访问令牌 ACCESS_TOKEN" aria-label="访问令牌">
-        <button id="saveToken">保存</button>
+      <div class="top-actions">
         <button id="btnSync" class="primary">同步邮件</button>
+        <button id="btnToken" class="quiet" aria-label="设置访问令牌" title="设置访问令牌">🔑</button>
         <button id="btnTheme" class="quiet" aria-label="切换深色模式">🌙</button>
       </div>
     </header>
@@ -66,32 +65,23 @@
 
       <section class="view on" id="view-inbox">
         <div id="notice"></div>
+        <div class="filter-bar">
+          <input id="q" class="f-q" placeholder="搜索主题 / 发件人 / 正文" aria-label="搜索">
+          <select id="acct" class="f-sel" aria-label="账号"><option value="">全部账号</option></select>
+          <select id="folder" class="f-sel" aria-label="文件夹"><option value="">全部文件夹</option></select>
+          <label class="check-label muted"><input id="unread" type="checkbox"> 只看未读</label>
+          <button id="btnSearch" class="primary">搜索</button>
+          <button id="btnTest">测试连接</button>
+          <span class="f-sep" aria-hidden="true"></span>
+          <label class="check-label muted"><input id="autoSync" type="checkbox"> 自动同步</label>
+          <select id="syncEvery" class="f-sel f-narrow" aria-label="自动同步间隔">
+            <option value="1">每 1 分钟</option>
+            <option value="5" selected>每 5 分钟</option>
+            <option value="15">每 15 分钟</option>
+          </select>
+          <span class="f-counts muted" id="counts">—</span>
+        </div>
         <div class="layout-mail">
-          <div class="card filter-rail">
-            <h2>筛选条件</h2>
-            <div class="stack">
-              <input id="q" placeholder="搜索主题 / 发件人 / 正文">
-              <select id="acct"><option value="">全部账号</option></select>
-              <select id="folder"><option value="">全部文件夹</option></select>
-              <label class="check-label muted"><input id="unread" type="checkbox"> 只看未读邮件</label>
-              <div class="row">
-                <button id="btnSearch" class="primary">搜索</button>
-                <button id="btnTest">测试连接</button>
-              </div>
-            </div>
-            <h2 style="margin-top:22px">自动同步</h2>
-            <div class="stack">
-              <label class="check-label muted"><input id="autoSync" type="checkbox"> 定时同步新邮件</label>
-              <select id="syncEvery" aria-label="自动同步间隔">
-                <option value="1">每 1 分钟</option>
-                <option value="5" selected>每 5 分钟</option>
-                <option value="15">每 15 分钟</option>
-              </select>
-            </div>
-            <h2 style="margin-top:22px">缓存统计</h2>
-            <div id="counts" class="muted">—</div>
-          </div>
-
           <div class="card panel-list">
             <div class="panel-head">
               <h2>邮件列表</h2>
@@ -102,10 +92,14 @@
               <span id="selCount">已选 0</span>
               <span class="spacer"></span>
               <button id="btnThreadView" aria-pressed="false">会话视图</button>
+            </div>
+            <div class="batchbar" id="batchBar" hidden>
+              <span id="batchCount">已选 0 封</span>
               <button id="btnBatchRead">标记已读</button>
               <button id="btnBatchUnread">标记未读</button>
-              <button id="btnBatchMove">移动到…</button>
+              <button id="btnBatchMove">移动</button>
               <button id="btnBatchDel" class="danger">删除</button>
+              <button id="btnBatchClear" class="quiet">取消</button>
             </div>
             <div class="mail-head"><span></span><span>主题 / 发件人</span><span>时间</span></div>
             <div id="mailList"></div>
@@ -186,6 +180,15 @@
         <div class="row" style="margin-bottom:14px"><button id="btnAddAcct" class="primary">＋ 添加邮箱账号</button></div>
         <div class="acct-grid" id="acctGrid"></div>
       </section>
+
+      <div id="loginMask" class="modal-mask" style="display:none">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+          <h3 id="loginTitle">输入访问令牌</h3>
+          <p class="muted" style="margin:0 0 12px">就是服务端 <code>.env</code> 里的 <code>ACCESS_TOKEN</code>，只保存在本机浏览器。</p>
+          <input id="token" type="password" placeholder="ACCESS_TOKEN" aria-label="访问令牌" autocomplete="off">
+          <div class="row"><button id="saveToken" class="primary">保存并进入</button></div>
+        </div>
+      </div>
 
       <div id="addAcctModal" class="modal-mask" style="display:none">
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="addAcctTitle">
