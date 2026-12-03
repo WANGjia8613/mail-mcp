@@ -1,5 +1,22 @@
 # 变更记录
 
+## 0.1.9 — 邮件详情空状态居中
+
+**问题**：右侧详情面板的「选择一封邮件」那块内容**整体贴左**，右边空出一大片（1600 宽下内容中心 x≈803，面板中心 x≈1103，偏左 300px）。
+
+**根因**：初始 HTML 里 `#detail` 自己就带着 `class="empty-state"`，而 `.detail-card>#detail{display:flex;align-items:stretch;…}`
+（为了邮件正文 iframe 撑满而加的）**把它自己的 `display:grid;place-items:center` 覆盖掉了** →
+`.empty-card` 作为 flex 子项在左端按 `max-width:340px` 定宽，于是永远贴左。
+
+**改法**：
+- `#detail` 不再带 `empty-state` 类，空状态改成它内部的子元素（结构跟 `resetDetail()` 生成的一致，
+  之前刷新页面和点关闭后的两种结构终于统一了）
+- 新增 `.detail-card>#detail>.empty-state{flex:1 1 auto;width:100%}`，让空状态铺满详情区，
+  自身 `place-items:center` 才能真正居中（顺带垂直方向也居中了）
+
+**验证**：1600 宽下 `.empty-card` 中心 x=1103 = 面板中心 x=1103（原来 803）；390 宽下
+中心 x=190 = 面板中心 x=190；打开/关闭详情、Esc、取消的行为回归测试全部通过。
+
 ## 0.1.8 — 邮件详情可以关掉了
 
 **问题**：点开一封邮件后，列表那行会变蓝、底部出现批量操作条，但**没有任何办法关掉详情**

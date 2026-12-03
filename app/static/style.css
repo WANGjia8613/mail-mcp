@@ -192,6 +192,9 @@ label{color:var(--text-2)}
 .detail-card .row{flex-wrap:wrap}
 .detail-card .row>button{flex:0 0 auto}
 #detail>#bodyWrap{width:100%;min-width:0}
+/* 空状态（选择一封邮件）要占满整个详情区才会真正居中；以前 #detail 自己带 empty-state 类，
+   被 .detail-card>#detail 的 flex 规则盖掉，变成左边靠齐、右边一大片空白 */
+.detail-card>#detail>.empty-state{flex:1 1 auto;width:100%}
 .detail-head{display:grid;gap:10px;margin-bottom:14px;flex:0 0 auto}
 .kv{display:grid;grid-template-columns:76px minmax(0,1fr);gap:10px;font-size:12.5px;overflow-wrap:anywhere;word-break:break-word}
 .kv span{min-width:0}
